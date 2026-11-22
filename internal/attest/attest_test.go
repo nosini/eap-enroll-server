@@ -270,7 +270,7 @@ func newFixture(t *testing.T, kd keyDesc) fixture {
 	return fixture{
 		root: root, inter: inter, key: key,
 		chain:  []*x509.Certificate{leaf, inter.cert, root.cert},
-		policy: Policy{Roots: []*x509.Certificate{root.cert}},
+		policy: Policy{Roots: []*x509.Certificate{root.cert}, VerifiedBootKeys: []string{hex.EncodeToString(testBootKey)}},
 	}
 }
 
@@ -324,6 +324,9 @@ func TestVerifyPolicy(t *testing.T) {
 		{"boot key not pinned", "is not pinned", func(_ *keyDesc, p *Policy) {
 			p.VerifiedBootKeys = []string{hex.EncodeToString(bytes.Repeat([]byte{0x24}, 32))}
 		}},
+		{"SelfSigned without pinned keys", "is not pinned", func(_ *keyDesc, p *Policy) {
+			p.VerifiedBootKeys = nil
+		}},
 		{"app package match but digest mismatch", "no pinned signing certificate", func(k *keyDesc, p *Policy) {
 			k.software = setField(k.software, authAttestationApplication,
 				octets(applicationIDDER("org.example.eapenroll", 1, appDigest[:])))
@@ -344,7 +347,7 @@ func TestVerifyPolicy(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			kd := goodDescription(challenge)
-			policy := Policy{}
+			policy := Policy{VerifiedBootKeys: []string{hex.EncodeToString(testBootKey)}}
 			tc.change(&kd, &policy)
 			f := newFixture(t, kd)
 			policy.Roots = f.policy.Roots
@@ -383,6 +386,117 @@ func TestVerifyPolicy(t *testing.T) {
 			t.Error(err)
 		}
 	})
+
+	// Verified boot passes whether or not keys are pinned: the list is
+	// only for SelfSigned.
+	for name, keys := range map[string][]string{
+		"none":  nil,
+		"other": {hex.EncodeToString(bytes.Repeat([]byte{0x24}, 32))},
+	} {
+		t.Run("Verified boot, pinned keys "+name, func(t *testing.T) {
+			kd := goodDescription(challenge)
+			kd.hardware = setField(kd.hardware, authRootOfTrust, rootOfTrustDER(testBootKey, true, bootVerified))
+			f := newFixture(t, kd)
+			f.policy.VerifiedBootKeys = keys
+			res, err := Verify(f.chain, f.key.Public(), challenge, f.policy, nil, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.VerifiedBootState != "Verified" {
+				t.Errorf("boot state %q", res.VerifiedBootState)
+			}
+		})
+	}
+}
+
+func TestVerifyPatchLevel(t *testing.T) {
+	challenge := []byte("challenge")
+	// The fixture's certificates are valid around time.Now, so the levels
+	// are relative to it. A month-only level counts from the first, so
+	// two months back is at most 92 days old and four months back at
+	// least 120.
+	now := time.Now().UTC()
+	const maxAge = 100 * 24 * time.Hour
+	ym := func(d time.Time) int { return d.Year()*100 + int(d.Month()) }
+	ymd := func(d time.Time) int { return ym(d)*100 + d.Day() }
+	cur, twoBack, fourBack := now, now.AddDate(0, -2, 0), now.AddDate(0, -4, 0)
+	withLevels := func(os, vendor, boot int) keyDesc {
+		kd := goodDescription(challenge)
+		kd.hardware = setField(kd.hardware, authOSVersion, integer(160000))
+		for _, l := range []struct{ tag, value int }{
+			{authOSPatchLevel, os}, {authVendorPatchLevel, vendor}, {authBootPatchLevel, boot},
+		} {
+			if l.value >= 0 {
+				kd.hardware = setField(kd.hardware, l.tag, integer(l.value))
+			}
+		}
+		return kd
+	}
+	cases := []struct {
+		name   string
+		kd     keyDesc
+		maxAge time.Duration
+		want   string // "" for success
+	}{
+		{"current levels", withLevels(ym(cur), ymd(cur), ymd(cur)), maxAge, ""},
+		{"two months back", withLevels(ym(twoBack), ymd(twoBack), ymd(twoBack)), maxAge, ""},
+		{"day 00", withLevels(ym(cur), ym(cur)*100, ym(cur)*100), maxAge, ""},
+		{"month-only vendor patch level", withLevels(ym(cur), ym(cur), -1), maxAge, ""},
+		{"vendor and boot levels optional", withLevels(ym(cur), -1, -1), maxAge, ""},
+		{"old OS patch level", withLevels(ym(fourBack), ymd(cur), ymd(cur)), maxAge, "OS patch level"},
+		{"old vendor patch level", withLevels(ym(cur), ymd(fourBack), ymd(cur)), maxAge, "vendor patch level"},
+		{"old boot patch level", withLevels(ym(cur), ymd(cur), ymd(fourBack)), maxAge, "boot patch level"},
+		{"missing OS patch level", withLevels(-1, ymd(cur), ymd(cur)), maxAge, "OS patch level is missing"},
+		{"zero OS patch level", withLevels(0, -1, -1), maxAge, "is not YYYYMM or YYYYMMDD"},
+		{"invalid month", withLevels(ym(cur)/100*100+13, -1, -1), maxAge, "not a valid date"},
+		{"old levels without a maximum age", withLevels(202001, 20200101, 20200101), 0, ""},
+		{"no levels without a maximum age", goodDescription(challenge), 0, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, tc.kd)
+			f.policy.MaxPatchAge = tc.maxAge
+			_, err := Verify(f.chain, f.key.Public(), challenge, f.policy, nil, now)
+			if tc.want == "" {
+				if err != nil {
+					t.Error(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %v, want %q", err, tc.want)
+			}
+		})
+	}
+
+	t.Run("result", func(t *testing.T) {
+		f := newFixture(t, withLevels(202611, 20261105, 20261101))
+		res, err := Verify(f.chain, f.key.Public(), challenge, f.policy, nil, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.OSVersion != 160000 || res.OSPatchLevel != 202611 ||
+			res.VendorPatchLevel != 20261105 || res.BootPatchLevel != 20261101 {
+			t.Errorf("result %+v", res)
+		}
+	})
+}
+
+func TestPatchDate(t *testing.T) {
+	for level, want := range map[int]string{
+		202611:   "2026-11-01",
+		20261105: "2026-11-05",
+		20261100: "2026-11-01",
+		20240229: "2024-02-29",
+	} {
+		got, err := patchDate(level)
+		if err != nil || got.Format(time.DateOnly) != want {
+			t.Errorf("patchDate(%d) = %v, %v; want %s", level, got, err, want)
+		}
+	}
+	for _, level := range []int{0, 2026, 202600, 202613, 20261131, 20250229, 2026110, 202611051} {
+		if _, err := patchDate(level); err == nil {
+			t.Errorf("patchDate(%d) accepted", level)
+		}
+	}
 }
 
 func TestVerifyChain(t *testing.T) {

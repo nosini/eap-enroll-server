@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func write(t *testing.T, dir string, v map[string]any) string {
@@ -65,6 +66,7 @@ func TestKeyAttestation(t *testing.T) {
 		"status_url":         "https://android.googleapis.com/attestation/status",
 		"require_strongbox":  true,
 		"verified_boot_keys": []string{"AABB", "ccdd"},
+		"max_patch_age":      "2160h",
 		"app_package":        "org.example.eapenroll",
 		"app_signing_certs":  []string{digest},
 	}
@@ -74,12 +76,16 @@ func TestKeyAttestation(t *testing.T) {
 	}
 	a := c.KeyAttestation
 	if a == nil || a.RootsFile != roots || !a.RequireStrongBox || a.AppPackage != "org.example.eapenroll" ||
-		len(a.VerifiedBootKeys) != 2 || len(a.AppSigningCerts) != 1 {
+		len(a.VerifiedBootKeys) != 2 || len(a.AppSigningCerts) != 1 || a.MaxPatchAge.D != 2160*time.Hour {
 		t.Fatalf("key_attestation: %+v", a)
 	}
 
 	cases := map[string]func(a map[string]any){
 		"complete":           func(a map[string]any) {},
+		"shortest patch age": func(a map[string]any) { a["max_patch_age"] = "744h" },
+		"short patch age":    func(a map[string]any) { a["max_patch_age"] = "720h" },
+		"zero patch age":     func(a map[string]any) { a["max_patch_age"] = "0s" },
+		"bad patch age":      func(a map[string]any) { a["max_patch_age"] = "90d" },
 		"missing roots":      func(a map[string]any) { delete(a, "roots_file") },
 		"no status url":      func(a map[string]any) { delete(a, "status_url") },
 		"http status url":    func(a map[string]any) { a["status_url"] = "http://enroll.example.org/status" },
@@ -106,10 +112,11 @@ func TestKeyAttestation(t *testing.T) {
 		change(a)
 		v["key_attestation"] = a
 		_, err := Load(write(t, dir, v))
-		if name == "complete" && err != nil {
-			t.Errorf("complete key_attestation refused: %v", err)
+		ok := name == "complete" || name == "shortest patch age"
+		if ok && err != nil {
+			t.Errorf("%s: refused: %v", name, err)
 		}
-		if name != "complete" && err == nil {
+		if !ok && err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}

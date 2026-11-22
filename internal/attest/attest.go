@@ -32,7 +32,11 @@ const (
 	authPurpose                = 1
 	authOrigin                 = 702
 	authRootOfTrust            = 704
+	authOSVersion              = 705
+	authOSPatchLevel           = 706
 	authAttestationApplication = 709
+	authVendorPatchLevel       = 718
+	authBootPatchLevel         = 719
 )
 
 const (
@@ -60,9 +64,15 @@ type Policy struct {
 	Roots []*x509.Certificate
 	// RequireStrongBox also requires both security levels to be StrongBox.
 	RequireStrongBox bool
-	// VerifiedBootKeys, if non-empty, are the allowed verifiedBootKey
-	// values as hex, compared case-insensitively.
+	// VerifiedBootKeys are the verifiedBootKey values (hex, compared
+	// case-insensitively) accepted with SelfSigned boot. Verified boot
+	// doesn't need them; SelfSigned boot with a key not listed, or with
+	// none listed, is refused.
 	VerifiedBootKeys []string
+	// MaxPatchAge, if positive, requires the hardware-enforced OS patch
+	// level, and the vendor and boot patch levels when present, to be no
+	// older than this.
+	MaxPatchAge time.Duration
 	// AppPackage and AppSigningCerts, if set, require the attestation to
 	// name the app and one of its signing certificate digests (hex
 	// SHA-256).
@@ -77,6 +87,12 @@ type Result struct {
 	DeviceLocked       bool
 	VerifiedBootKey    string
 	AttestationVersion int
+	// OSVersion, OSPatchLevel (YYYYMM), VendorPatchLevel and
+	// BootPatchLevel (YYYYMMDD) are 0 when the attestation lacks them.
+	OSVersion        int
+	OSPatchLevel     int
+	VendorPatchLevel int
+	BootPatchLevel   int
 }
 
 // keyDescription is the DER structure in the leaf's key description
@@ -281,9 +297,54 @@ func Verify(chain []*x509.Certificate, pub crypto.PublicKey, challenge []byte, p
 	if rt.VerifiedBootState != bootVerified && rt.VerifiedBootState != bootSelfSigned {
 		return res, fmt.Errorf("verified boot state is %s, not Verified or SelfSigned", res.VerifiedBootState)
 	}
-	if len(p.VerifiedBootKeys) != 0 &&
+	// Verified means the OS is signed with the device maker's key, which
+	// the secure hardware knows. SelfSigned means an OS key that the
+	// owner enrolled when relocking, so any OS could have it; only pinned
+	// keys (such as GrapheneOS's) count.
+	if rt.VerifiedBootState == bootSelfSigned &&
 		!slices.ContainsFunc(p.VerifiedBootKeys, func(k string) bool { return strings.EqualFold(k, res.VerifiedBootKey) }) {
-		return res, fmt.Errorf("verified boot key %s is not pinned", res.VerifiedBootKey)
+		return res, fmt.Errorf("verified boot key %s is not pinned for SelfSigned boot", res.VerifiedBootKey)
+	}
+
+	for _, l := range []struct {
+		tag int
+		dst *int
+	}{
+		{authOSVersion, &res.OSVersion},
+		{authOSPatchLevel, &res.OSPatchLevel},
+		{authVendorPatchLevel, &res.VendorPatchLevel},
+		{authBootPatchLevel, &res.BootPatchLevel},
+	} {
+		if field, ok := hardware[l.tag]; ok {
+			if *l.dst, err = decodeInteger(field); err != nil {
+				return res, fmt.Errorf("hardware-enforced tag %d: %w", l.tag, err)
+			}
+		}
+	}
+	if p.MaxPatchAge > 0 {
+		if _, ok := hardware[authOSPatchLevel]; !ok {
+			return res, errors.New("hardware-enforced OS patch level is missing")
+		}
+		for _, l := range []struct {
+			name  string
+			tag   int
+			value int
+		}{
+			{"OS", authOSPatchLevel, res.OSPatchLevel},
+			{"vendor", authVendorPatchLevel, res.VendorPatchLevel},
+			{"boot", authBootPatchLevel, res.BootPatchLevel},
+		} {
+			if _, ok := hardware[l.tag]; !ok {
+				continue
+			}
+			date, err := patchDate(l.value)
+			if err != nil {
+				return res, fmt.Errorf("%s patch level: %w", l.name, err)
+			}
+			if now.Sub(date) > p.MaxPatchAge {
+				return res, fmt.Errorf("%s patch level %d is older than %s", l.name, l.value, p.MaxPatchAge)
+			}
+		}
 	}
 
 	if p.AppPackage != "" {
@@ -303,6 +364,29 @@ func Verify(chain []*x509.Certificate, pub crypto.PublicKey, challenge []byte, p
 		}
 	}
 	return res, nil
+}
+
+// patchDate turns a patch level (YYYYMM, or YYYYMMDD as the vendor and
+// boot levels are) into its date; a month-only level counts from the
+// first of the month, and so does day 00.
+func patchDate(level int) (time.Time, error) {
+	year, month, day := 0, 0, 1
+	switch {
+	case level >= 1000_00 && level <= 9999_12:
+		year, month = level/100, level%100
+	case level >= 1000_00_00 && level <= 9999_12_31:
+		year, month, day = level/10000, level/100%100, level%100
+		if day == 0 {
+			day = 1
+		}
+	default:
+		return time.Time{}, fmt.Errorf("%d is not YYYYMM or YYYYMMDD", level)
+	}
+	date := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
+	if month < 1 || month > 12 || date.Day() != day {
+		return time.Time{}, fmt.Errorf("%d is not a valid date", level)
+	}
+	return date, nil
 }
 
 // strongSignature lists the signature algorithms accepted in attestation

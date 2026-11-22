@@ -136,7 +136,10 @@ with the same code or credential. The service verifies the chain
 offline. This is not Play Integrity and needs no Google API (except the
 public revocation list); it works on stock Android and on
 GrapheneOS, which reports `SelfSigned` verified boot with its own
-verified-boot key.
+verified-boot key; the service accepts `SelfSigned` only for OS keys it
+has pinned. It may also refuse a phone whose security patch level is
+too old (`403 attestation_refused`); updating the phone and retrying
+with a new key fixes that.
 
 On Android, the app generates the device key with the challenge and then
 reads the certificate chain:

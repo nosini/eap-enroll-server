@@ -74,6 +74,7 @@ type KeyAttestation struct {
 	StatusURL        string   `json:"status_url"`
 	RequireStrongBox bool     `json:"require_strongbox"`
 	VerifiedBootKeys []string `json:"verified_boot_keys"`
+	MaxPatchAge      Duration `json:"max_patch_age"`
 	AppPackage       string   `json:"app_package"`
 	AppSigningCerts  []string `json:"app_signing_certs"`
 }
@@ -233,6 +234,11 @@ func (c *Config) validate() error {
 			if _, err := hex.DecodeString(k); err != nil {
 				errs = append(errs, fmt.Errorf("key_attestation.verified_boot_keys[%d] is not hex: %w", i, err))
 			}
+		}
+		// Patch levels may name only the month, so a phone updated at
+		// the start of a month is a month behind at its end.
+		if a.MaxPatchAge.Text != "" && a.MaxPatchAge.D < 31*24*time.Hour {
+			errs = append(errs, errors.New("key_attestation.max_patch_age must be at least 744h (31 days)"))
 		}
 		// Required: a renewal's challenge is the hash of the presented
 		// credential, which whoever holds a copy knows, so without the app

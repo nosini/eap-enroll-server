@@ -14,6 +14,7 @@ import (
 	"encoding/asn1"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -106,20 +107,29 @@ const testAppPackage = "org.example.eapenroll"
 
 var testAppDigest = bytes.Repeat([]byte{0xab}, 32)
 
+// testBootKey is the pinned SelfSigned verified-boot key.
+var testBootKey = bytes.Repeat([]byte{0x5a}, 32)
+
 // attKeyDescription builds a valid TEE key description: generated, SIGN,
-// locked, SelfSigned verified boot, for the test app.
+// locked, SelfSigned verified boot with the pinned key, this month's
+// patch levels, for the test app.
 func attKeyDescription(challenge []byte) []byte {
 	return attKeyDescriptionFor(challenge, testAppPackage)
 }
 
 // attKeyDescriptionFor is attKeyDescription naming another app package.
 func attKeyDescriptionFor(challenge []byte, appPackage string) []byte {
-	bootKey := bytes.Repeat([]byte{0x5a}, 32)
-	rootOfTrust := attSequence(attOctets(bootKey), attBoolean(true), attEnumerated(1))
+	rootOfTrust := attSequence(attOctets(testBootKey), attBoolean(true), attEnumerated(1))
+	now := time.Now().UTC()
+	patchMonth := now.Year()*100 + int(now.Month())
 	hardware := attAuthorizationList(
 		attField{1, attSet(attInteger(2))},
 		attField{702, attInteger(0)},
 		attField{704, rootOfTrust},
+		attField{705, attInteger(160000)},
+		attField{706, attInteger(patchMonth)},
+		attField{718, attInteger(patchMonth*100 + 1)},
+		attField{719, attInteger(patchMonth*100 + 1)},
 	)
 	appID := attSequence(
 		attSet(attSequence(attOctets([]byte(appPackage)), attInteger(1))),
@@ -167,10 +177,12 @@ func newAttestationEnv(t *testing.T, keepStatus bool) (*env, *ca, *ca) {
 	inter := root.intermediate(t, "Attestation Intermediate")
 	e := newEnvWith(t, func(cfg map[string]any, dir string) {
 		cfg["key_attestation"] = map[string]any{
-			"roots_file":        writeFile(t, dir, "att-roots.pem", pemCert(root.cert)),
-			"status_url":        "https://status.example.org/attestation/status",
-			"app_package":       testAppPackage,
-			"app_signing_certs": []string{hex.EncodeToString(testAppDigest)},
+			"roots_file":         writeFile(t, dir, "att-roots.pem", pemCert(root.cert)),
+			"status_url":         "https://status.example.org/attestation/status",
+			"app_package":        testAppPackage,
+			"app_signing_certs":  []string{hex.EncodeToString(testAppDigest)},
+			"verified_boot_keys": []string{hex.EncodeToString(testBootKey)},
+			"max_patch_age":      "2160h",
 		}
 	})
 	if !keepStatus {
@@ -197,10 +209,15 @@ func (e *env) postAttested(client *http.Client, path, bearer string, body []byte
 
 func TestAttestationEnroll(t *testing.T) {
 	e, root, inter := newAttestationEnv(t, false)
+	if p := e.svc.attestation; p.MaxPatchAge != 2160*time.Hour || len(p.VerifiedBootKeys) != 1 {
+		t.Fatalf("attestation policy %+v", p)
+	}
 	code := e.code("alice", "Phone")
 	key := newKey(t, elliptic.P256())
 	challenge := sha256.Sum256([]byte(code))
 	header := attestationHeader(t, root, inter, key, challenge[:])
+	now := time.Now().UTC()
+	patchMonth := now.Year()*100 + int(now.Month())
 
 	r := e.postAttested(e.client(nil), "device/simpleenroll", code, csrBody(t, key, "x"), header)
 	if r.status != 200 {
@@ -211,6 +228,10 @@ func TestAttestationEnroll(t *testing.T) {
 		`"attestation_verified_boot_state":"SelfSigned"`,
 		`"attestation_device_locked":true`,
 		`"attestation_version":200`,
+		`"attestation_os_version":160000`,
+		fmt.Sprintf(`"attestation_os_patch_level":%d`, patchMonth),
+		fmt.Sprintf(`"attestation_vendor_patch_level":%d`, patchMonth*100+1),
+		fmt.Sprintf(`"attestation_boot_patch_level":%d`, patchMonth*100+1),
 	} {
 		if !strings.Contains(e.logs.String(), want) {
 			t.Errorf("log lacks %s", want)

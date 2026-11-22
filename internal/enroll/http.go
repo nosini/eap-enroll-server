@@ -205,6 +205,10 @@ func attestationLogAttrs(res attest.Result) []any {
 		"attestation_device_locked", res.DeviceLocked,
 		"attestation_verified_boot_key", res.VerifiedBootKey,
 		"attestation_version", res.AttestationVersion,
+		"attestation_os_version", res.OSVersion,
+		"attestation_os_patch_level", res.OSPatchLevel,
+		"attestation_vendor_patch_level", res.VendorPatchLevel,
+		"attestation_boot_patch_level", res.BootPatchLevel,
 	}
 }
 

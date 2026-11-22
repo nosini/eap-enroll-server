@@ -111,6 +111,7 @@ func New(cfg *config.Config, st *store.Store, bao *openbao.Client, log *slog.Log
 			Roots:            roots,
 			RequireStrongBox: ka.RequireStrongBox,
 			VerifiedBootKeys: ka.VerifiedBootKeys,
+			MaxPatchAge:      ka.MaxPatchAge.D,
 			AppPackage:       ka.AppPackage,
 			AppSigningCerts:  ka.AppSigningCerts,
 		}
