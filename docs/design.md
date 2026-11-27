@@ -190,9 +190,10 @@ are required with it:
   certificate above the leaf's issuer has them, they must allow it to
   sign certificates and its path length must hold. The leaf's issuer is
   exempt: factory chains' attestation (batch) key certificates are
-  `CA:FALSE` with only `digitalSignature`, so whoever holds a batch key
-  under a pinned root can sign attestations; that is why Google's
-  revocation list matters. The leaf's validity dates are ignored because
+  `CA:FALSE` with only `digitalSignature` (and a `CA:FALSE` leaf issuer
+  doesn't count against its issuers' path length), so whoever holds a
+  batch key under a pinned root can sign attestations; that is why
+  Google's revocation list matters. The leaf's validity dates are ignored because
   Android's are unreliable; intermediates and the pinned root must be
   valid now.
 - No certificate in the chain, including the pinned root it ends at and

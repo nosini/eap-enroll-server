@@ -852,6 +852,23 @@ func TestVerifyCAConstraints(t *testing.T) {
 			t.Error(err)
 		}
 	})
+	t.Run("intermediate path length zero above end-entity batch key", func(t *testing.T) {
+		root := newTestCA(t, nil, "Root", nil)
+		inter := newTestCAWith(t, root, "Intermediate", pathLenZero)
+		batch := newTestCAWith(t, inter, "Batch", endEntity)
+		if err := verify(t, root, batch, inter); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Run("path length zero above CA intermediate and end-entity batch key", func(t *testing.T) {
+		root := newTestCA(t, nil, "Root", nil)
+		top := newTestCAWith(t, root, "Top", pathLenZero)
+		inter := newTestCA(t, top, "Intermediate", nil)
+		batch := newTestCAWith(t, inter, "Batch", endEntity)
+		if err := verify(t, root, batch, inter, top); err == nil || !strings.Contains(err.Error(), "allows 0 intermediates below it") {
+			t.Errorf("error %v", err)
+		}
+	})
 	for _, tc := range []struct {
 		name, want string
 		change     func(*x509.Certificate)

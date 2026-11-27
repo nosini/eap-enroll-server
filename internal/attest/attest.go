@@ -169,9 +169,16 @@ func Verify(chain []*x509.Certificate, pub crypto.PublicKey, challenge []byte, p
 		}
 	}
 	// The issuers above the one that signed the leaf must be allowed to
-	// issue certificates as far as they say (checkCA).
+	// issue certificates as far as they say (checkCA). A leaf issuer that
+	// declares CA:FALSE is an end-entity batch key, not a CA, so it
+	// doesn't count against its issuers' path length constraint (RFC 5280
+	// §4.2.1.9).
+	nonCABatch := 0
+	if len(chain) > 1 && chain[1].BasicConstraintsValid && !chain[1].IsCA {
+		nonCABatch = 1
+	}
 	for i := 2; i < len(chain); i++ {
-		if err := checkCA(chain[i], i-1); err != nil {
+		if err := checkCA(chain[i], i-1-nonCABatch); err != nil {
 			return res, fmt.Errorf("attestation certificate %d %w", i, err)
 		}
 	}
@@ -199,7 +206,7 @@ func Verify(chain []*x509.Certificate, pub crypto.PublicKey, challenge []byte, p
 		}
 		anchor = root
 	}
-	if err := checkCA(anchor, len(chain)-1); err != nil {
+	if err := checkCA(anchor, len(chain)-1-nonCABatch); err != nil {
 		return res, fmt.Errorf("pinned root %q %w", anchor.Subject, err)
 	}
 
