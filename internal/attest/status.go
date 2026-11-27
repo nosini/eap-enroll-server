@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -133,9 +134,12 @@ func (l *StatusList) Refresh(ctx context.Context) error {
 	if len(body) > statusMaxBody {
 		return fmt.Errorf("status list is larger than %d bytes", statusMaxBody)
 	}
-	entries, err := parseStatusList(body)
+	entries, skipped, err := parseStatusList(body)
 	if err != nil {
 		return err
+	}
+	if len(skipped) > 0 {
+		l.log.Warn("attestation_status_entries_skipped", "count", len(skipped), "examples", skipped[:min(len(skipped), 5)])
 	}
 	l.mu.Lock()
 	l.entries = entries
@@ -145,29 +149,49 @@ func (l *StatusList) Refresh(ctx context.Context) error {
 	return nil
 }
 
-func parseStatusList(body []byte) (map[string]string, error) {
+// statusRank orders statuses for entries that name the same serial in
+// different spellings: the one that refuses wins.
+func statusRank(status string) int {
+	switch status {
+	case "REVOKED":
+		return 2
+	case "SUSPENDED":
+		return 1
+	}
+	return 0
+}
+
+// parseStatusList returns the entries by normalized serial, and the keys
+// it skipped because they aren't serials: one odd entry mustn't turn the
+// whole list, and with it every attestation, away.
+func parseStatusList(body []byte) (entries map[string]string, skipped []string, err error) {
 	var doc struct {
 		Entries map[string]struct {
 			Status string `json:"status"`
 		} `json:"entries"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
-		return nil, fmt.Errorf("status list is not JSON: %w", err)
+		return nil, nil, fmt.Errorf("status list is not JSON: %w", err)
 	}
-	// Google's list is never empty; an empty one is a broken answer, and
-	// accepting it would silently turn revocation checks off.
-	if len(doc.Entries) == 0 {
-		return nil, errors.New("status list has no entries")
-	}
-	entries := make(map[string]string, len(doc.Entries))
+	entries = make(map[string]string, len(doc.Entries))
 	for text, entry := range doc.Entries {
 		n, ok := new(big.Int).SetString(text, 16)
 		if !ok || n.Sign() < 0 {
-			return nil, fmt.Errorf("status list has an invalid serial %q", text)
+			skipped = append(skipped, text)
+			continue
 		}
-		entries[n.Text(16)] = strings.ToUpper(entry.Status)
+		key, status := n.Text(16), strings.ToUpper(entry.Status)
+		if old, ok := entries[key]; !ok || statusRank(status) > statusRank(old) {
+			entries[key] = status
+		}
 	}
-	return entries, nil
+	slices.Sort(skipped)
+	// Google's list is never empty; an empty one is a broken answer, and
+	// accepting it would silently turn revocation checks off.
+	if len(entries) == 0 {
+		return nil, nil, errors.New("status list has no entries")
+	}
+	return entries, skipped, nil
 }
 
 // Check refuses revoked or suspended certificates and fails closed when

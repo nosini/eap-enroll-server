@@ -78,8 +78,29 @@ func TestStatusListRefresh(t *testing.T) {
 
 func TestParseStatusListRefusesEmpty(t *testing.T) {
 	for _, body := range []string{`{}`, `{"entries":{}}`} {
-		if _, err := parseStatusList([]byte(body)); err == nil {
+		if _, _, err := parseStatusList([]byte(body)); err == nil {
 			t.Errorf("%s accepted", body)
+		}
+	}
+}
+
+// TestParseStatusListOddEntries checks that keys that aren't serials are
+// skipped rather than failing the list, unless nothing else is left, and
+// that a refusing status wins over another spelling of the same serial.
+func TestParseStatusListOddEntries(t *testing.T) {
+	entries, skipped, err := parseStatusList([]byte(`{"entries":{
+		"-1234": {"status": "REVOKED"}, "0xab": {"status": "REVOKED"}, "cd": {"status": "REVOKED"}}}`))
+	if err != nil || entries["cd"] != "REVOKED" || len(entries) != 1 || len(skipped) != 2 {
+		t.Errorf("odd keys: %v, skipped %v, %v", entries, skipped, err)
+	}
+	if _, _, err := parseStatusList([]byte(`{"entries":{"-1": {"status": "REVOKED"}}}`)); err == nil {
+		t.Error("list without a single serial accepted")
+	}
+	for range 50 {
+		entries, _, err := parseStatusList([]byte(`{"entries":{
+			"00ab": {"status": "REVOKED"}, "ab": {"status": "VALID"}, "0ab": {"status": "SUSPENDED"}}}`))
+		if err != nil || entries["ab"] != "REVOKED" {
+			t.Fatalf("serial spelled three ways: %v %v", entries, err)
 		}
 	}
 }

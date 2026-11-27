@@ -276,7 +276,11 @@ Google occasionally revokes leaked attestation keys. `status_url` is
 Google's public revocation list (`https://android.googleapis.com/attestation/status`);
 the service only uses it to refuse, and treats it as unavailable rather
 than valid when it cannot load a fresh copy. Keys that leaked but aren't
-on the list yet still pass.
+on the list yet still pass. Entries whose key isn't a hex serial are
+skipped and logged (`attestation_status_entries_skipped`) rather than
+failing the whole list; a list without a single usable entry counts as
+not loaded. Entries that spell the same serial differently keep the
+status that refuses.
 
 ## Rate limits
 
