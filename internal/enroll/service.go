@@ -343,8 +343,9 @@ func checkSAN(c *x509.Certificate, uri string) error {
 		if rest, err = asn1.Unmarshal(rest, &gn); err != nil {
 			return errors.New("issued certificate has a malformed subjectAltName")
 		}
-		if gn.Class != asn1.ClassContextSpecific || gn.Tag != 6 {
-			return fmt.Errorf("issued certificate has an unexpected SAN type (class %d, tag %d)", gn.Class, gn.Tag)
+		// A URI is a primitive [6]; crypto/x509 skips a constructed one.
+		if gn.Class != asn1.ClassContextSpecific || gn.Tag != 6 || gn.IsCompound {
+			return fmt.Errorf("issued certificate has an unexpected SAN type (class %d, tag %d, constructed %v)", gn.Class, gn.Tag, gn.IsCompound)
 		}
 		got = append(got, string(gn.Bytes))
 	}
@@ -356,6 +357,10 @@ func checkSAN(c *x509.Certificate, uri string) error {
 	}
 	if len(got) != 1 || got[0] != uri {
 		return fmt.Errorf("issued URI SANs %v, expected %q", got, uri)
+	}
+	// What Authenticate will read must agree with the raw extension.
+	if len(c.URIs) != 1 || c.URIs[0].String() != uri {
+		return fmt.Errorf("issued certificate's parsed URIs %v, expected %q", c.URIs, uri)
 	}
 	return nil
 }

@@ -462,6 +462,19 @@ func TestCheckIssued(t *testing.T) {
 	if err := checkIssued(issued(deviceCA, withSAN(otherName), true), csr, "alice", uri, device, now); err == nil {
 		t.Error("device credential with an otherName SAN accepted")
 	}
+	// The URI in a constructed [6] tag, which crypto/x509 skips: the
+	// credential would carry no URI for Authenticate.
+	constructed, err := asn1.Marshal(asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 6, IsCompound: true, Bytes: []byte(uri)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	constructedSAN, err := asn1.Marshal(asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSequence, IsCompound: true, Bytes: constructed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkIssued(issued(deviceCA, withSAN(constructedSAN), true), csr, "alice", uri, device, now); err == nil {
+		t.Error("device credential with a constructed URI SAN accepted")
+	}
 	if err := checkIssued(issued(deviceCA, base(), true), csr, "alice", uri, device, now); err == nil {
 		t.Error("device credential without a URI SAN accepted")
 	}
