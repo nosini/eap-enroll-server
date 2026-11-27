@@ -75,10 +75,11 @@ func TestCertificateLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	add := func(kind, serial string, issued time.Time) error {
-		return s.AddCertificate(ctx, Certificate{
+		_, err := s.AddCertificate(ctx, Certificate{
 			Serial: serial, Kind: kind, DeviceID: dev.ID,
 			Issued: issued, NotAfter: issued.Add(48 * time.Hour),
-		})
+		}, "")
+		return err
 	}
 
 	// The sixth valid Wi-Fi certificate is refused in the transaction.
@@ -90,21 +91,21 @@ func TestCertificateLimits(t *testing.T) {
 	if err := add(KindWifi, "wifi5", now); !errors.Is(err, ErrTooManyCertificates) {
 		t.Errorf("sixth valid Wi-Fi certificate: %v", err)
 	}
-	if err := s.CheckCertificateLimit(ctx, dev.ID, KindWifi, now); !errors.Is(err, ErrTooManyCertificates) {
+	if err := s.CheckIssue(ctx, dev.ID, KindWifi, "", now); !errors.Is(err, ErrTooManyCertificates) {
 		t.Errorf("check at the valid cap: %v", err)
 	}
 	// A revoked certificate frees a slot.
 	if err := s.MarkRevoked(ctx, KindWifi, "wifi0", now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.CheckCertificateLimit(ctx, dev.ID, KindWifi, now); err != nil {
+	if err := s.CheckIssue(ctx, dev.ID, KindWifi, "", now); err != nil {
 		t.Errorf("check after revoking one: %v", err)
 	}
 	if err := add(KindWifi, "wifi5", now); err != nil {
 		t.Errorf("add after revoking one: %v", err)
 	}
 	// Expired ones don't count as valid either.
-	if err := s.CheckCertificateLimit(ctx, dev.ID, KindWifi, now.Add(3*24*time.Hour)); err != nil {
+	if err := s.CheckIssue(ctx, dev.ID, KindWifi, "", now.Add(3*24*time.Hour)); err != nil {
 		t.Errorf("expired certificates count as valid: %v", err)
 	}
 
@@ -119,7 +120,7 @@ func TestCertificateLimits(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := s.CheckCertificateLimit(ctx, dev.ID, KindDevice, now); !errors.Is(err, ErrTooManyCertificates) {
+	if err := s.CheckIssue(ctx, dev.ID, KindDevice, "", now); !errors.Is(err, ErrTooManyCertificates) {
 		t.Errorf("check at the 24 hour cap: %v", err)
 	}
 	// The transaction enforces it too, so concurrent requests that all
@@ -130,7 +131,7 @@ func TestCertificateLimits(t *testing.T) {
 	if err := add(KindDevice, "device5", now.Add(issuanceWindow+time.Minute)); err != nil {
 		t.Errorf("add after the window: %v", err)
 	}
-	if err := s.CheckCertificateLimit(ctx, dev.ID, KindDevice, now.Add(issuanceWindow+time.Minute)); err != nil {
+	if err := s.CheckIssue(ctx, dev.ID, KindDevice, "", now.Add(issuanceWindow+time.Minute)); err != nil {
 		t.Errorf("check after the window: %v", err)
 	}
 }
@@ -153,9 +154,9 @@ func TestPruneDevices(t *testing.T) {
 	}
 	add := func(d Device, kind, serial string, notAfter time.Time) {
 		t.Helper()
-		if err := s.AddCertificate(ctx, Certificate{
+		if _, err := s.AddCertificate(ctx, Certificate{
 			Serial: serial, Kind: kind, DeviceID: d.ID, Issued: now.Add(-time.Hour), NotAfter: notAfter,
-		}); err != nil {
+		}, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -250,13 +251,20 @@ func TestCredentialUse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	add := func(serial string) {
-		t.Helper()
-		if err := s.AddCertificate(ctx, Certificate{
+	// renew records serial as issued with presented and returns the
+	// unused credentials that superseded.
+	renew := func(serial, presented string) ([]string, error) {
+		return s.AddCertificate(ctx, Certificate{
 			Serial: serial, Kind: KindDevice, DeviceID: dev.ID, Issued: now, NotAfter: now.Add(time.Hour),
-		}); err != nil {
-			t.Fatal(err)
+		}, presented)
+	}
+	add := func(serial, presented string) []string {
+		t.Helper()
+		got, err := renew(serial, presented)
+		if err != nil {
+			t.Fatalf("add %s with %q: %v", serial, presented, err)
 		}
+		return got
 	}
 	state := func(serial string) Certificate {
 		t.Helper()
@@ -267,7 +275,7 @@ func TestCredentialUse(t *testing.T) {
 		return c
 	}
 
-	add("a")
+	add("a", "")
 	if err := s.UseCredential(ctx, dev.ID, "a", now); err != nil {
 		t.Fatalf("use a: %v", err)
 	}
@@ -278,11 +286,12 @@ func TestCredentialUse(t *testing.T) {
 		t.Errorf("another device's credential: %v", err)
 	}
 
-	// Two renewals with a; b is replaced by c before it was used.
-	add("b")
-	add("c")
-	if got, err := s.SupersedeUnused(ctx, dev.ID, "a", "c", now); err != nil || len(got) != 1 || got[0] != "b" {
-		t.Fatalf("supersede unused: %v %v", got, err)
+	// Two renewals with a; recording c replaces b, which was never used.
+	if got := add("b", "a"); len(got) != 0 {
+		t.Fatalf("first renewal superseded %v", got)
+	}
+	if got := add("c", "a"); len(got) != 1 || got[0] != "b" {
+		t.Fatalf("second renewal superseded %v", got)
 	}
 	if c := state("b"); c.Superseded == nil {
 		t.Error("b not superseded")
@@ -301,10 +310,28 @@ func TestCredentialUse(t *testing.T) {
 	if err := s.UseCredential(ctx, dev.ID, "a", now); !errors.Is(err, ErrSuperseded) {
 		t.Errorf("use of a superseded credential: %v", err)
 	}
+	// A request that authenticated with a before c was used can't record
+	// anything any more, neither a renewal nor a Wi-Fi certificate.
+	if _, err := renew("x", "a"); !errors.Is(err, ErrSuperseded) {
+		t.Errorf("renewal with a superseded credential: %v", err)
+	}
+	if _, err := s.AddCertificate(ctx, Certificate{
+		Serial: "w", Kind: KindWifi, DeviceID: dev.ID, Issued: now, NotAfter: now.Add(time.Hour),
+	}, "a"); !errors.Is(err, ErrSuperseded) {
+		t.Errorf("Wi-Fi certificate with a superseded credential: %v", err)
+	}
+	if err := s.CheckIssue(ctx, dev.ID, KindWifi, "a", now); !errors.Is(err, ErrSuperseded) {
+		t.Errorf("check with a superseded credential: %v", err)
+	}
+	if _, err := s.Certificate(ctx, KindDevice, "x"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("refused renewal recorded: %v", err)
+	}
+	if _, err := renew("x", "nonexistent"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("renewal with an unknown credential: %v", err)
+	}
 	// Used credentials are never replaced as unused.
-	add("d")
-	if got, err := s.SupersedeUnused(ctx, dev.ID, "a", "d", now); err != nil || len(got) != 0 {
-		t.Errorf("supersede after c was used: %v %v", got, err)
+	if got := add("d", "c"); len(got) != 0 {
+		t.Errorf("renewal with c superseded %v", got)
 	}
 
 	list, err := s.SupersededCertificates(ctx, dev.ID, now)
@@ -323,9 +350,87 @@ func TestCredentialUse(t *testing.T) {
 	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM certificates`).Scan(&valid); err != nil || valid != 4 {
 		t.Fatalf("certificates: %d %v", valid, err)
 	}
-	add("e") // the third valid one
-	if err := s.CheckCertificateLimit(ctx, dev.ID, KindDevice, now); !errors.Is(err, ErrTooManyCertificates) {
+	add("e", "") // the third valid one
+	if err := s.CheckIssue(ctx, dev.ID, KindDevice, "", now); !errors.Is(err, ErrTooManyCertificates) {
 		t.Errorf("check at the cap: %v", err)
+	}
+}
+
+// Unused renewals don't count against the valid cap for the next renewal
+// with the same credential, which replaces them. A database where they
+// weren't replaced (before the replacing moved into AddCertificate's
+// transaction) recovers with the next renewal.
+func TestRenewalAtValidCap(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	hash := []byte("code-hash")
+	if err := s.CreateCode(ctx, hash, "alice", "Phone", now, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	dev, err := s.UseCode(ctx, hash, "00000000-0000-4000-8000-000000000013", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	add := func(serial, presented string) ([]string, error) {
+		return s.AddCertificate(ctx, Certificate{
+			Serial: serial, Kind: KindDevice, DeviceID: dev.ID, Issued: now, NotAfter: now.Add(time.Hour),
+		}, presented)
+	}
+	// a is in use; b and c are unused renewals that weren't replaced.
+	for _, serial := range []string{"a", "b", "c"} {
+		if _, err := add(serial, ""); err != nil {
+			t.Fatal(err)
+		}
+		if serial == "a" {
+			if err := s.UseCredential(ctx, dev.ID, "a", now); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := s.CheckIssue(ctx, dev.ID, KindDevice, "", now); !errors.Is(err, ErrTooManyCertificates) {
+		t.Fatalf("not at the cap: %v", err)
+	}
+	if err := s.CheckIssue(ctx, dev.ID, KindDevice, "a", now); err != nil {
+		t.Errorf("check for a renewal with a: %v", err)
+	}
+	if got, err := add("d", "a"); err != nil || len(got) != 2 || got[0] != "b" || got[1] != "c" {
+		t.Errorf("renewal with a: superseded %v, %v", got, err)
+	}
+}
+
+// Another device's credential can't authorise issuing.
+func TestCheckIssueOtherDevice(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	var devs []Device
+	for i, id := range []string{"00000000-0000-4000-8000-000000000011", "00000000-0000-4000-8000-000000000012"} {
+		hash := []byte(fmt.Sprintf("code-%d", i))
+		if err := s.CreateCode(ctx, hash, "alice", "Phone", now, now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		d, err := s.UseCode(ctx, hash, id, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		devs = append(devs, d)
+	}
+	if _, err := s.AddCertificate(ctx, Certificate{
+		Serial: "a", Kind: KindDevice, DeviceID: devs[0].ID, Issued: now, NotAfter: now.Add(time.Hour),
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddCertificate(ctx, Certificate{
+		Serial: "w", Kind: KindWifi, DeviceID: devs[1].ID, Issued: now, NotAfter: now.Add(time.Hour),
+	}, "a"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("another device's credential: %v", err)
+	}
+	if _, err := s.DisableDevice(ctx, devs[0].ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CheckIssue(ctx, devs[0].ID, KindWifi, "a", now); !errors.Is(err, ErrDeviceDisabled) {
+		t.Errorf("disabled device: %v", err)
 	}
 }
 

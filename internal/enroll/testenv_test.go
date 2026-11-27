@@ -147,6 +147,10 @@ type fakeBao struct {
 	twoCerts bool
 	// issued are the certificates the fake signed, in order.
 	issued []*x509.Certificate
+	// before, if set, is called with each request's method and path
+	// before the fake handles it, without holding mu, so it can send
+	// requests to the service itself.
+	before func(method, path string)
 }
 
 const (
@@ -173,9 +177,15 @@ func (f *fakeBao) reply(w http.ResponseWriter, status int, v any) {
 }
 
 func (f *fakeBao) serve(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/v1/")
+	f.mu.Lock()
+	before := f.before
+	f.mu.Unlock()
+	if before != nil {
+		before(r.Method, path)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	path := strings.TrimPrefix(r.URL.Path, "/v1/")
 	var body map[string]any
 	if r.Method == http.MethodPost {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {

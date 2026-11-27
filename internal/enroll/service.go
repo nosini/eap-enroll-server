@@ -392,21 +392,42 @@ func checkIssuer(c *x509.Certificate, issuers []*x509.Certificate) error {
 	return fmt.Errorf("issued certificate isn't signed by a configured CA (issuer %q)", c.Issuer)
 }
 
+// issueFailure maps an error of store.CheckIssue or store.AddCertificate
+// to the answer.
+func issueFailure(err error) error {
+	switch {
+	case errors.Is(err, store.ErrDeviceDisabled):
+		return fail(403, "device_disabled", "device is disabled", nil)
+	case errors.Is(err, store.ErrSuperseded):
+		// The request authenticated before its credential was superseded,
+		// like one on a connection opened before: the phone may have
+		// switched meanwhile. Presenting it again on a new connection is
+		// reuse (Authenticate).
+		return fail(401, "credential_superseded", "client certificate was replaced; reconnect with the current one", nil)
+	case errors.Is(err, store.ErrTooManyCertificates):
+		return fail(429, "too_many_certificates", "too many certificates for this device", nil)
+	}
+	return fail(500, "store_error", "internal error", err)
+}
+
 // sign checks the user, signs the CSR, checks the result and records it.
-// It returns the certificate followed by the CA chain.
-func (s *Service) sign(ctx context.Context, p profile, dev store.Device, csr *x509.CertificateRequest) ([]*x509.Certificate, error) {
+// presented is the serial of the device credential the request
+// authenticated with ("" when enrolling with a code); it must still be
+// current when the certificate is recorded. sign returns the certificate
+// followed by the CA chain, and for a renewal the unused credentials that
+// recording it superseded (store.AddCertificate).
+func (s *Service) sign(ctx context.Context, p profile, dev store.Device, presented string, csr *x509.CertificateRequest) ([]*x509.Certificate, []string, error) {
 	name, err := s.bao.EnabledUser(ctx, dev.Username)
 	if errors.Is(err, openbao.ErrUserNotEnabled) {
-		return nil, fail(403, "user_disabled", "user is not enabled", nil)
+		return nil, nil, fail(403, "user_disabled", "user is not enabled", nil)
 	}
 	if err != nil {
-		return nil, fail(502, "openbao_error", "certificate authority unavailable", err)
+		return nil, nil, fail(502, "openbao_error", "certificate authority unavailable", err)
 	}
-	if err := s.store.CheckCertificateLimit(ctx, dev.ID, p.kind, s.now()); err != nil {
-		if errors.Is(err, store.ErrTooManyCertificates) {
-			return nil, fail(429, "too_many_certificates", "too many certificates for this device", nil)
-		}
-		return nil, fail(500, "store_error", "internal error", err)
+	// Checked again when recording; this only avoids signing in vain, for
+	// example after a request body that took long to arrive.
+	if err := s.store.CheckIssue(ctx, dev.ID, p.kind, presented, s.now()); err != nil {
+		return nil, nil, issueFailure(err)
 	}
 	req := openbao.SignRequest{
 		CSR:               string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr.Raw})),
@@ -430,32 +451,28 @@ func (s *Service) sign(ctx context.Context, p profile, dev store.Device, csr *x5
 			} else {
 				s.log.Error("revoke_failed", "mount", p.mount, "error", "unusable sign answer names no serial")
 			}
-			return nil, fail(502, "openbao_wrong_certificate", "certificate authority error", err)
+			return nil, nil, fail(502, "openbao_wrong_certificate", "certificate authority error", err)
 		}
-		return nil, fail(502, "openbao_error", "certificate authority unavailable", err)
+		return nil, nil, fail(502, "openbao_error", "certificate authority unavailable", err)
 	}
 	serial := openbao.SerialText(signed.Certificate.SerialNumber)
 	if err := checkIssued(signed, csr, name, uri, p, s.now()); err != nil {
 		s.revokeUnrecorded(ctx, p.mount, serial)
-		return nil, fail(502, "openbao_wrong_certificate", "certificate authority error", err)
+		return nil, nil, fail(502, "openbao_wrong_certificate", "certificate authority error", err)
 	}
-	err = s.store.AddCertificate(ctx, store.Certificate{
+	// Once signed, the certificate is recorded even if the client has gone
+	// away, so the database matches OpenBao.
+	superseded, err := s.store.AddCertificate(context.WithoutCancel(ctx), store.Certificate{
 		Serial: serial, Kind: p.kind, DeviceID: dev.ID,
 		Issued: s.now(), NotAfter: signed.Certificate.NotAfter,
-	})
+	}, presented)
 	if err != nil {
 		s.revokeUnrecorded(ctx, p.mount, serial)
-		switch {
-		case errors.Is(err, store.ErrDeviceDisabled):
-			return nil, fail(403, "device_disabled", "device is disabled", nil)
-		case errors.Is(err, store.ErrTooManyCertificates):
-			return nil, fail(429, "too_many_certificates", "too many certificates for this device", nil)
-		}
-		return nil, fail(500, "store_error", "internal error", err)
+		return nil, nil, issueFailure(err)
 	}
 	s.log.Info("certificate_issued", "kind", p.kind, "device", dev.ID, "username", name,
 		"serial", serial, "not_after", signed.Certificate.NotAfter.UTC())
-	return append([]*x509.Certificate{signed.Certificate}, signed.Chain...), nil
+	return append([]*x509.Certificate{signed.Certificate}, signed.Chain...), superseded, nil
 }
 
 // revokeUnrecorded revokes a certificate that was issued but not handed
@@ -488,7 +505,7 @@ func (s *Service) EnrollDevice(ctx context.Context, code string, csr *x509.Certi
 	case err != nil:
 		return dev, nil, fail(500, "store_error", "internal error", err)
 	}
-	certs, err := s.sign(ctx, s.deviceProfile(), dev, csr)
+	certs, _, err := s.sign(ctx, s.deviceProfile(), dev, "", csr)
 	if err != nil {
 		if derr := s.store.DeleteDevice(context.WithoutCancel(ctx), dev.ID); derr != nil {
 			s.log.Error("store_error", "device", dev.ID, "error", derr.Error())
@@ -592,30 +609,25 @@ func (s *Service) credentialReuse(ctx context.Context, dev store.Device, cert st
 	return fail(403, "credential_reuse", "device is disabled", nil)
 }
 
-// EnrollWifi issues a Wi-Fi certificate to an authenticated device.
-func (s *Service) EnrollWifi(ctx context.Context, dev store.Device, csr *x509.CertificateRequest) ([]*x509.Certificate, error) {
-	return s.sign(ctx, s.wifiProfile(), dev, csr)
+// EnrollWifi issues a Wi-Fi certificate to a device that authenticated
+// with the device credential presented.
+func (s *Service) EnrollWifi(ctx context.Context, dev store.Device, presented string, csr *x509.CertificateRequest) ([]*x509.Certificate, error) {
+	certs, _, err := s.sign(ctx, s.wifiProfile(), dev, presented, csr)
+	return certs, err
 }
 
 // ReenrollDevice issues a new device credential to a device that
 // authenticated with the credential presented. The presented one stays
 // valid until the new one is first used. Credentials that earlier
-// renewals with presented issued and that were never used are superseded:
-// the phone didn't get them, or someone else holds them. So a phone whose
-// renewal answers got lost can always renew again, and a copy of the
-// credential can't keep an unused renewal in reserve.
+// renewals with presented issued and that were never used are superseded
+// in the transaction that records the new one: the phone didn't get them,
+// or someone else holds them. So a phone whose renewal answers got lost
+// can always renew again, and a copy of the credential can't keep an
+// unused renewal in reserve.
 func (s *Service) ReenrollDevice(ctx context.Context, dev store.Device, presented string, csr *x509.CertificateRequest) ([]*x509.Certificate, error) {
-	certs, err := s.sign(ctx, s.deviceProfile(), dev, csr)
+	certs, unused, err := s.sign(ctx, s.deviceProfile(), dev, presented, csr)
 	if err != nil {
 		return nil, err
-	}
-	issued := openbao.SerialText(certs[0].SerialNumber)
-	unused, err := s.store.SupersedeUnused(ctx, dev.ID, presented, issued, s.now())
-	if err != nil {
-		// They stay valid until the next renewal or the new credential's
-		// first use; the new one is recorded, so answer with it.
-		s.log.Error("store_error", "device", dev.ID, "error", err.Error())
-		return certs, nil
 	}
 	if len(unused) > 0 {
 		s.log.Info("unused_credentials_superseded", "device", dev.ID, "username", dev.Username, "serials", unused)

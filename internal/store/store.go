@@ -298,22 +298,59 @@ func (s *Store) Device(ctx context.Context, id string) (Device, error) {
 	return d, nil
 }
 
-// AddCertificate records an issued certificate. It fails with
-// ErrDeviceDisabled if the device was disabled meanwhile and with
-// ErrTooManyCertificates if the device is at one of the caps
-// CheckCertificateLimit checks; the caller must then revoke the
+// AddCertificate records an issued certificate. presented is the serial of
+// the device credential the request authenticated with, or "" for a
+// device's first credential, issued with a code.
+//
+// It fails as CheckIssue does: the caller must then revoke the
 // certificate. Because SQLite serialises writers, either this insert
-// happens before the device is disabled (and disabling sees and revokes
-// the certificate) or it fails, and concurrent requests can't exceed the
-// caps.
-func (s *Store) AddCertificate(ctx context.Context, c Certificate) error {
+// happens before the device is disabled or presented is superseded (and
+// disabling or the next renewal sees the certificate) or it fails, and
+// concurrent requests can't exceed the caps.
+//
+// Recording a device credential issued with presented also supersedes,
+// in the same transaction, the credentials that earlier renewals with
+// presented issued and that were never used; it returns their serials.
+func (s *Store) AddCertificate(ctx context.Context, c Certificate, presented string) (superseded []string, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
+	if err := checkIssue(ctx, tx, c.DeviceID, c.Kind, presented, c.Issued); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO certificates (serial, kind, device_id, issued, not_after) VALUES (?, ?, ?, ?, ?)`,
+		c.Serial, c.Kind, c.DeviceID, unix(c.Issued), unix(c.NotAfter)); err != nil {
+		return nil, err
+	}
+	if c.Kind == KindDevice && presented != "" {
+		if superseded, err = supersedeUnused(ctx, tx, c.DeviceID, presented, c.Serial, c.Issued); err != nil {
+			return nil, err
+		}
+	}
+	return superseded, tx.Commit()
+}
+
+// CheckIssue reports whether the device may get another certificate of
+// kind at now, for a request that authenticated with the device
+// credential presented ("" for the first credential, issued with a
+// code): ErrNotFound if the device or presented doesn't exist,
+// ErrDeviceDisabled if the device is disabled, ErrSuperseded if presented
+// is superseded or revoked, and ErrTooManyCertificates if the device
+// already has the maximum number of valid certificates of kind
+// (unrevoked, unexpired and not superseded) or was issued the maximum
+// number within issuanceWindow. For a renewal, the unused credentials
+// that recording it supersedes don't count as valid.
+func (s *Store) CheckIssue(ctx context.Context, deviceID, kind, presented string, now time.Time) error {
+	return checkIssue(ctx, s.db, deviceID, kind, presented, now)
+}
+
+// checkIssue is CheckIssue on a database or transaction.
+func checkIssue(ctx context.Context, q queryer, deviceID, kind, presented string, now time.Time) error {
 	var disabled sql.NullInt64
-	err = tx.QueryRowContext(ctx, `SELECT disabled FROM devices WHERE id = ?`, c.DeviceID).Scan(&disabled)
+	err := q.QueryRowContext(ctx, `SELECT disabled FROM devices WHERE id = ?`, deviceID).Scan(&disabled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -323,34 +360,36 @@ func (s *Store) AddCertificate(ctx context.Context, c Certificate) error {
 	if disabled.Valid {
 		return ErrDeviceDisabled
 	}
-	if err := checkLimits(ctx, tx, c.DeviceID, c.Kind, c.Issued); err != nil {
-		return err
+	if presented != "" {
+		c, err := readCertificate(ctx, q, KindDevice, presented)
+		if err != nil {
+			return err
+		}
+		if c.DeviceID != deviceID {
+			return ErrNotFound
+		}
+		if c.Superseded != nil || c.Revoked != nil {
+			return ErrSuperseded
+		}
 	}
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO certificates (serial, kind, device_id, issued, not_after) VALUES (?, ?, ?, ?, ?)`,
-		c.Serial, c.Kind, c.DeviceID, unix(c.Issued), unix(c.NotAfter)); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return checkLimits(ctx, q, deviceID, kind, presented, now)
 }
 
-// CheckCertificateLimit reports whether the device may get another
-// certificate of kind at now: ErrTooManyCertificates if it already has
-// the maximum number of valid ones (unrevoked, unexpired and not
-// superseded) or was issued the maximum number within issuanceWindow.
-func (s *Store) CheckCertificateLimit(ctx context.Context, deviceID, kind string, now time.Time) error {
-	return checkLimits(ctx, s.db, deviceID, kind, now)
-}
-
-// checkLimits is CheckCertificateLimit on a database or transaction.
-func checkLimits(ctx context.Context, q queryer, deviceID, kind string, now time.Time) error {
+// checkLimits checks the caps of CheckIssue. Device credentials issued
+// after presented that were never used don't count as valid: a renewal
+// with presented supersedes them.
+func checkLimits(ctx context.Context, q queryer, deviceID, kind, presented string, now time.Time) error {
 	var valid, issued int
 	err := q.QueryRowContext(ctx, `
 		SELECT
-		  coalesce(sum(CASE WHEN revoked IS NULL AND superseded IS NULL AND not_after > ? THEN 1 ELSE 0 END), 0),
+		  coalesce(sum(CASE WHEN revoked IS NULL AND superseded IS NULL AND not_after > ?
+		    AND NOT (kind = 'device' AND used IS NULL
+		             AND rowid > coalesce((SELECT rowid FROM certificates WHERE kind = 'device' AND serial = ?),
+		                                  9223372036854775807))
+		    THEN 1 ELSE 0 END), 0),
 		  coalesce(sum(CASE WHEN issued > ? THEN 1 ELSE 0 END), 0)
 		FROM certificates WHERE device_id = ? AND kind = ?`,
-		unix(now), unix(now.Add(-issuanceWindow)), deviceID, kind).Scan(&valid, &issued)
+		unix(now), presented, unix(now.Add(-issuanceWindow)), deviceID, kind).Scan(&valid, &issued)
 	if err != nil {
 		return err
 	}
@@ -424,12 +463,12 @@ func (s *Store) UseCredential(ctx context.Context, deviceID, serial string, now 
 	return tx.Commit()
 }
 
-// SupersedeUnused marks the device credentials that were issued after
+// supersedeUnused marks the device credentials that were issued after
 // presented and before issued and never used as superseded: renewals with
 // presented whose answers the phone didn't get, or that someone else
 // holds. It returns their serials.
-func (s *Store) SupersedeUnused(ctx context.Context, deviceID, presented, issued string, now time.Time) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx,
+func supersedeUnused(ctx context.Context, tx *sql.Tx, deviceID, presented, issued string, now time.Time) ([]string, error) {
+	rows, err := tx.QueryContext(ctx,
 		`UPDATE certificates SET superseded = ?
 		 WHERE device_id = ? AND kind = 'device' AND used IS NULL AND superseded IS NULL AND revoked IS NULL
 		   AND rowid > (SELECT rowid FROM certificates WHERE kind = 'device' AND serial = ?)

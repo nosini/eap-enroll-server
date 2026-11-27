@@ -404,7 +404,7 @@ func (s *Service) handleEnroll(event string, p profile) http.HandlerFunc {
 		if p.kind == store.KindDevice {
 			certs, err = s.ReenrollDevice(r.Context(), dev, serial, csr)
 		} else {
-			certs, err = s.EnrollWifi(r.Context(), dev, csr)
+			certs, err = s.EnrollWifi(r.Context(), dev, serial, csr)
 		}
 		if err != nil {
 			s.refuse(w, r, event, err, "device", dev.ID, "username", dev.Username)

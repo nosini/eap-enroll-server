@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -633,5 +634,118 @@ func TestExpiredCredentialFailsHandshake(t *testing.T) {
 	}
 	if r := e.post(e.client(nil), "device/simpleenroll", code, csrBody(t, newKey(t, elliptic.P256()), "x")); r.status != 200 {
 		t.Errorf("setup without a client certificate: %d %s", r.status, r.body)
+	}
+}
+
+// A request that authenticated with a credential the owner replaces while
+// OpenBao signs gets nothing: not a renewal that would outrank the
+// owner's credential, not a Wi-Fi certificate, and it doesn't replace the
+// owner's pending renewal. What OpenBao signed for it is revoked, and the
+// device stays enabled.
+func TestSupersededWhileSigning(t *testing.T) {
+	for _, tc := range []struct {
+		path  string
+		curve elliptic.Curve
+		mount string
+	}{
+		{"device/simplereenroll", elliptic.P256(), "pki-enroll"},
+		{"wifi/simpleenroll", elliptic.P384(), "pki-radius"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			e := newEnv(t)
+			oldTLS, _ := e.enrollDevice("alice")
+			k2 := newKey(t, elliptic.P256())
+			r := e.post(e.client(oldTLS), "device/simplereenroll", "", csrBody(t, k2, "x"))
+			if r.status != 200 {
+				t.Fatalf("renew: %d %s", r.status, r.body)
+			}
+			second := tlsCert(r.certs, k2)
+
+			// While OpenBao signs for the old credential, the owner switches
+			// to the second one and renews it again.
+			var third *tls.Certificate
+			var armed atomic.Bool
+			armed.Store(true)
+			e.bao.mu.Lock()
+			e.bao.before = func(method, path string) {
+				if !strings.Contains(path, "/sign/") || !armed.CompareAndSwap(true, false) {
+					return
+				}
+				if r := e.post(e.client(second), "wifi/confirm", "", []byte("zz")); r.status != 400 {
+					t.Errorf("owner switches: %d %s", r.status, r.body)
+				}
+				k3 := newKey(t, elliptic.P256())
+				r := e.post(e.client(second), "device/simplereenroll", "", csrBody(t, k3, "x"))
+				if r.status != 200 {
+					t.Errorf("owner renews again: %d %s", r.status, r.body)
+					return
+				}
+				third = tlsCert(r.certs, k3)
+			}
+			e.bao.mu.Unlock()
+
+			r = e.post(e.client(oldTLS), tc.path, "", csrBody(t, newKey(t, tc.curve), "x"))
+			if r.status != 401 || r.header.Get("Enroll-Error") != "credential_superseded" {
+				t.Fatalf("old credential: %d %q", r.status, r.header.Get("Enroll-Error"))
+			}
+			if third == nil {
+				t.Fatal("owner's renewal failed")
+			}
+			refused := e.bao.issued[len(e.bao.issued)-1]
+			if !contains(e.bao.revoked[tc.mount], colonHex(refused.SerialNumber)) {
+				t.Error("certificate signed for the old credential not revoked")
+			}
+			if _, err := e.store.Certificate(context.Background(), store.KindDevice, openbao.SerialText(refused.SerialNumber)); err == nil {
+				t.Error("certificate signed for the old credential recorded")
+			}
+			// The owner's pending renewal works.
+			if r := e.post(e.client(third), "wifi/simpleenroll", "", csrBody(t, newKey(t, elliptic.P384()), "x")); r.status != 200 {
+				t.Errorf("owner's renewed credential: %d %q", r.status, r.header.Get("Enroll-Error"))
+			}
+			if n := e.events("credential_reuse"); n != 0 {
+				t.Errorf("credential_reuse logged %d times", n)
+			}
+		})
+	}
+}
+
+// A credential superseded after the request authenticated, for example
+// while its body was slow to arrive, is refused before OpenBao signs.
+func TestSupersededBeforeSigning(t *testing.T) {
+	e := newEnv(t)
+	oldTLS, _ := e.enrollDevice("alice")
+	k := newKey(t, elliptic.P256())
+	r := e.post(e.client(oldTLS), "device/simplereenroll", "", csrBody(t, k, "x"))
+	if r.status != 200 {
+		t.Fatalf("renew: %d %s", r.status, r.body)
+	}
+	renewed := tlsCert(r.certs, k)
+
+	// The user check right after authentication is the point to switch.
+	var armed atomic.Bool
+	armed.Store(true)
+	e.bao.mu.Lock()
+	e.bao.before = func(method, path string) {
+		if !strings.HasPrefix(path, "kv/") || !armed.CompareAndSwap(true, false) {
+			return
+		}
+		if r := e.post(e.client(renewed), "wifi/confirm", "", []byte("zz")); r.status != 400 {
+			t.Errorf("owner switches: %d %s", r.status, r.body)
+		}
+	}
+	signs := len(e.bao.signs)
+	e.bao.mu.Unlock()
+
+	r = e.post(e.client(oldTLS), "device/simplereenroll", "", csrBody(t, newKey(t, elliptic.P256()), "x"))
+	if r.status != 401 || r.header.Get("Enroll-Error") != "credential_superseded" {
+		t.Errorf("old credential: %d %q", r.status, r.header.Get("Enroll-Error"))
+	}
+	if armed.Load() {
+		t.Fatal("owner didn't switch")
+	}
+	e.bao.mu.Lock()
+	defer e.bao.mu.Unlock()
+	if n := len(e.bao.signs) - signs; n != 0 {
+		t.Errorf("OpenBao signed %d times", n)
 	}
 }

@@ -105,7 +105,7 @@ credential instead.
 | --- | --- | --- |
 | 400 | Malformed body, bad CSR, wrong key type, or missing/malformed key attestation when required (`bad_attestation`) | Fix the request; don't retry as is |
 | 401 | Missing, wrong, used or expired code; missing or unknown device credential (an expired one fails the TLS handshake, see [TLS](#tls)) | Setup needs a new code |
-| 401 (`credential_superseded`) | The request came over a connection opened with a device credential that has since been replaced | Close the connection and retry with the current credential |
+| 401 (`credential_superseded`) | The request came over a connection opened with a device credential that has since been replaced, or the credential was replaced while the request was handled | Close the connection and retry with the current credential |
 | 403 | Device or user disabled, a superseded device credential was reused, or key attestation was refused (`attestation_refused`) | Stop; tell the user |
 | 413 | Body too large | Don't retry |
 | 429 | Rate limited or too many certificates for this device; `Retry-After` in seconds | Wait at least that long |
