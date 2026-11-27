@@ -788,3 +788,73 @@ func TestReuseCheckAfterAdminDisable(t *testing.T) {
 		t.Errorf("device_disabled logged %d times", n)
 	}
 }
+
+// An empty address bucket (others behind the same NAT failing to
+// authenticate) doesn't hide what happened to a device's credential:
+// credential_superseded and credential_reuse are answered as they are.
+func TestAddressLimitDoesNotMaskCredentialState(t *testing.T) {
+	e := newEnv(t)
+	oldTLS, _ := e.enrollDevice("alice")
+	phone := e.client(oldTLS) // keeps its connection open
+	k := newKey(t, elliptic.P256())
+	r := e.post(phone, "device/simplereenroll", "", csrBody(t, k, "x"))
+	if r.status != 200 {
+		t.Fatalf("renew: %d %s", r.status, r.body)
+	}
+	if r := e.post(e.client(tlsCert(r.certs, k)), "wifi/confirm", "", []byte("zz")); r.status != 400 {
+		t.Fatalf("renewed credential: %d %s", r.status, r.body)
+	}
+	// New connections from now on are after the switch (times compare to
+	// the second).
+	e.advance(2 * time.Second)
+
+	body := csrBody(t, newKey(t, elliptic.P384()), "x")
+	for i := 0; i < postBurst; i++ {
+		if r := e.postBurst(e.client(nil), "wifi/simpleenroll", "", body); r.status != 401 {
+			t.Fatalf("authentication failure %d: %d", i, r.status)
+		}
+	}
+	if r := e.postBurst(e.client(nil), "wifi/simpleenroll", "", body); r.status != 429 {
+		t.Fatalf("empty address bucket: %d", r.status)
+	}
+
+	r = e.postBurst(phone, "wifi/simpleenroll", "", body)
+	if r.status != 401 || r.header.Get("Enroll-Error") != "credential_superseded" {
+		t.Errorf("old connection: %d %q", r.status, r.header.Get("Enroll-Error"))
+	}
+	r = e.postBurst(e.client(oldTLS), "wifi/simpleenroll", "", body)
+	if r.status != 403 || r.header.Get("Enroll-Error") != "credential_reuse" {
+		t.Errorf("new connection: %d %q", r.status, r.header.Get("Enroll-Error"))
+	}
+	// Other failures are still limited per address.
+	if r := e.postBurst(e.client(oldTLS), "wifi/simpleenroll", "", body); r.status != 429 {
+		t.Errorf("disabled device with an empty address bucket: %d %q", r.status, r.header.Get("Enroll-Error"))
+	}
+}
+
+// credential_superseded is charged to the device: a connection held open
+// from before the switch can't send without limit.
+func TestSupersededChargedToDevice(t *testing.T) {
+	e := newEnv(t)
+	oldTLS, _ := e.enrollDevice("alice")
+	phone := e.client(oldTLS)
+	k := newKey(t, elliptic.P256())
+	r := e.post(phone, "device/simplereenroll", "", csrBody(t, k, "x"))
+	if r.status != 200 {
+		t.Fatalf("renew: %d %s", r.status, r.body)
+	}
+	current := e.client(tlsCert(r.certs, k))
+	if r := e.post(current, "wifi/confirm", "", []byte("zz")); r.status != 400 {
+		t.Fatalf("renewed credential: %d %s", r.status, r.body)
+	}
+	var last result
+	for i := 0; i < deviceBurst+1; i++ {
+		last = e.postBurst(phone, "wifi/confirm", "", []byte("zz"))
+	}
+	if last.status != 429 {
+		t.Errorf("old connection after %d requests: %d %q", deviceBurst+1, last.status, last.header.Get("Enroll-Error"))
+	}
+	if r := e.postBurst(e.client(nil), "wifi/simpleenroll", "", []byte("x")); r.status != 401 {
+		t.Errorf("address bucket used: %d", r.status)
+	}
+}

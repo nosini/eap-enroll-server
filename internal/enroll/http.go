@@ -336,10 +336,7 @@ func (s *Service) authenticated(event string, next func(http.ResponseWriter, *ht
 		}
 		dev, serial, err := s.Authenticate(r.Context(), chains)
 		if err != nil {
-			// Only work without a valid device credential is limited per
-			// client address, so a shared address can't lock out a phone
-			// that has one.
-			if ok, wait := s.limits.allow(clientKey(r.RemoteAddr), s.now()); !ok {
+			if ok, wait := s.authFailureAllowed(r, dev, err); !ok {
 				s.rateLimited(w, r, event, wait)
 				return
 			}
@@ -361,6 +358,27 @@ func (s *Service) authenticated(event string, next func(http.ResponseWriter, *ht
 		}
 		next(w, r, dev, serial)
 	}
+}
+
+// authFailureAllowed charges a failed authentication to a rate limit and
+// reports whether it may be answered as it is, or else how long to wait.
+// Only work without a valid device credential is limited per client
+// address, so a shared address can't lock out a phone that has one or
+// hide what happened to it:
+//   - credential_superseded is the device's credential, replaced while
+//     the connection was open; it is charged to the device.
+//   - credential_reuse has already disabled the device, and a server
+//     error isn't the client's doing; both are answered as they are.
+func (s *Service) authFailureAllowed(r *http.Request, dev store.Device, err error) (bool, time.Duration) {
+	var f *Failure
+	errors.As(err, &f)
+	switch {
+	case f != nil && f.Reason == "credential_superseded":
+		return s.devices.allow(dev.ID, s.now())
+	case f == nil || f.Reason == "credential_reuse" || f.Status >= 500:
+		return true, 0
+	}
+	return s.limits.allow(clientKey(r.RemoteAddr), s.now())
 }
 
 // checkUser makes sure the device's user is still enabled; a disabled

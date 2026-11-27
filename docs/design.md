@@ -288,8 +288,12 @@ the same rate but a burst of 10 (setting up a phone takes several
 requests in a row): authentication comes first, and only a failed
 authentication is charged to the client address. A phone with a valid
 credential is therefore never affected by the address it shares with
-other clients, for example behind NAT or CGNAT. An authenticated request
-also checks that the device's user is still enabled.
+other clients, for example behind NAT or CGNAT. Nor are the answers
+about its credential: 401 `credential_superseded` (the phone's old
+connection) is charged to the device, and 403 `credential_reuse` (the
+device is already disabled) and server errors are never turned into a
+429. An authenticated request also checks that the device's user is
+still enabled.
 
 Per device, the service issues at most 5 valid Wi-Fi certificates and 3
 valid device credentials (superseded ones don't count), and at most 10
