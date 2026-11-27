@@ -299,9 +299,12 @@ func TestCodeRateLimit(t *testing.T) {
 			t.Fatalf("wrong code %d: %d", i, r.status)
 		}
 	}
-	// The bucket is empty now.
-	if r := e.postDirect(remote, "device/simpleenroll", "WRONGCODE", body); r.status != 429 || r.header.Get("Retry-After") == "" {
-		t.Fatalf("empty bucket: %d", r.status)
+	// The client is blocked now; the answer says for how long, not when
+	// its bucket has a token again.
+	retryAfter := func(wait time.Duration) string { return strconv.Itoa(int(wait.Seconds()) + 1) }
+	if r := e.postDirect(remote, "device/simpleenroll", "WRONGCODE", body); r.status != 429 ||
+		r.header.Get("Retry-After") != retryAfter(codeBlock) {
+		t.Fatalf("blocked: %d, Retry-After %q", r.status, r.header.Get("Retry-After"))
 	} else if r.header.Get("Enroll-Error") != "rate_limited" {
 		t.Errorf("rate limited: Enroll-Error %q", r.header.Get("Enroll-Error"))
 	}
@@ -311,12 +314,67 @@ func TestCodeRateLimit(t *testing.T) {
 	}
 	// Once the bucket has refilled, the block still refuses wrong codes,
 	// but not a valid one.
+	// Wrong codes refused by the block don't take tokens from the
+	// client's bucket, which its other POSTs need too.
 	e.advance(time.Minute)
-	if r := e.postDirect(remote, "device/simpleenroll", "WRONGCODE", body); r.status != 429 {
-		t.Errorf("blocked code: %d", r.status)
+	for i := 0; i < postBurst; i++ {
+		if r := e.postDirect(remote, "device/simpleenroll", "WRONGCODE", body); r.status != 429 ||
+			r.header.Get("Retry-After") != retryAfter(codeBlock-time.Minute) {
+			t.Errorf("blocked code %d: %d, Retry-After %q", i, r.status, r.header.Get("Retry-After"))
+		}
+	}
+	if r := e.postDirect(remote, "device/simpleenroll", "", body); r.status != 401 {
+		t.Errorf("no code after blocked attempts: %d, want 401", r.status)
 	}
 	if r := e.postDirect(remote, "device/simpleenroll", e.code("alice", "Phone"), body); r.status != 200 {
 		t.Errorf("valid code while blocked: %d %s", r.status, r.body)
+	}
+}
+
+// TestCodeRefused checks the limiter's side of a refused code: the block
+// is checked before the bucket, and an attempt refused by either isn't
+// counted. All of it happens under one lock, so concurrent attempts
+// can't pass the checks before a failure is counted.
+func TestCodeRefused(t *testing.T) {
+	l := newLimiter(postBurst)
+	now := time.Now()
+	for i := 0; i < codeFailLimit-1; i++ {
+		if ok, _, _ := l.codeRefused("c", now); !ok {
+			t.Fatalf("wrong code %d refused", i)
+		}
+	}
+	// One token is left; the next failure blocks the client.
+	if ok, _, _ := l.codeRefused("c", now); !ok {
+		t.Fatal("last wrong code before the block refused")
+	}
+	s := l.clients["c"]
+	if !s.blockedUntil.Equal(now.Add(codeBlock)) {
+		t.Fatalf("blocked until %v, want %v", s.blockedUntil, now.Add(codeBlock))
+	}
+	// Blocked attempts wait for the end of the block, take no token and
+	// count no failure, even when the bucket would have a token.
+	later := now.Add(time.Minute)
+	for i := 0; i < postBurst+1; i++ {
+		if ok, wait, _ := l.codeRefused("c", later); ok || wait != codeBlock-time.Minute {
+			t.Errorf("blocked attempt %d: ok %v, wait %v", i, ok, wait)
+		}
+	}
+	if s.tokens != 0 || !s.last.Equal(now) || s.fails != 0 {
+		t.Errorf("blocked attempts changed the entry: tokens %v, last %v, fails %d", s.tokens, s.last, s.fails)
+	}
+	if ok, _ := l.allow("c", later); !ok {
+		t.Error("blocked attempts emptied the bucket")
+	}
+	// An empty bucket refuses without counting a failure.
+	l = newLimiter(postBurst)
+	for i := 0; i < postBurst; i++ {
+		l.allow("d", now)
+	}
+	if ok, wait, _ := l.codeRefused("d", now); ok || wait <= 0 {
+		t.Errorf("empty bucket: ok %v, wait %v", ok, wait)
+	}
+	if s := l.clients["d"]; s.fails != 0 {
+		t.Errorf("refused attempt counted: fails %d", s.fails)
 	}
 }
 
@@ -366,7 +424,7 @@ func TestLimiter(t *testing.T) {
 	if warned != 1 {
 		t.Errorf("global warning %d times, want 1", warned)
 	}
-	if ok, _ := l.codeAllowed("fresh", now); !ok {
+	if ok, _, _ := l.codeRefused("fresh", now); !ok {
 		t.Error("global failures refuse a fresh client")
 	}
 	warned = 0

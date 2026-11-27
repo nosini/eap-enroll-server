@@ -150,7 +150,11 @@ func (l *limiter) state(key string, now time.Time) *clientState {
 func (l *limiter) allow(key string, now time.Time) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	s := l.state(key, now)
+	return l.take(l.state(key, now), now)
+}
+
+// take is allow on a client's entry, with l.mu held.
+func (l *limiter) take(s *clientState, now time.Time) (bool, time.Duration) {
 	s.tokens = min(l.burst, s.tokens+now.Sub(s.last).Seconds()*postRate)
 	s.last = now
 	if s.tokens < 1 {
@@ -160,15 +164,24 @@ func (l *limiter) allow(key string, now time.Time) (bool, time.Duration) {
 	return true, 0
 }
 
-// codeAllowed says whether a client may try a code now.
-func (l *limiter) codeAllowed(key string, now time.Time) (bool, time.Duration) {
+// codeRefused charges a wrong, used or expired code to the client, in one
+// step so that concurrent requests can't all pass the checks before any
+// failure is counted. A blocked client is refused with the rest of its
+// block, without taking a token. Otherwise a token is taken (or the wait
+// for one returned) and the failure counted as codeFailed does. ok means
+// the refusal may be answered as it is: the client hasn't been blocked
+// before this attempt and its bucket had a token.
+func (l *limiter) codeRefused(key string, now time.Time) (ok bool, wait time.Duration, warn bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	s := l.state(key, now)
 	if now.Before(s.blockedUntil) {
-		return false, s.blockedUntil.Sub(now)
+		return false, s.blockedUntil.Sub(now), false
 	}
-	return true, 0
+	if ok, wait := l.take(s, now); !ok {
+		return false, wait, false
+	}
+	return true, 0, l.fail(s, now)
 }
 
 // codeFailed records a wrong, used or expired code. It returns true when
@@ -177,6 +190,11 @@ func (l *limiter) codeAllowed(key string, now time.Time) (bool, time.Duration) {
 func (l *limiter) codeFailed(key string, now time.Time) (warn bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.fail(l.state(key, now), now)
+}
+
+// fail is codeFailed on a client's entry, with l.mu held.
+func (l *limiter) fail(s *clientState, now time.Time) (warn bool) {
 	if now.Sub(l.globalStart) >= globalFailWindow {
 		l.globalStart, l.globalFails, l.globalWarned = now, 0, false
 	}
@@ -185,7 +203,6 @@ func (l *limiter) codeFailed(key string, now time.Time) (warn bool) {
 		l.globalWarned = true
 		warn = true
 	}
-	s := l.state(key, now)
 	if now.Sub(s.failStart) >= codeFailWindow {
 		s.failStart, s.fails = now, 0
 	}

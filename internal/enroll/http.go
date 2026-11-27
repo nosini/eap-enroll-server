@@ -239,21 +239,25 @@ func bearer(r *http.Request) (string, bool) {
 // global warning per window when the failure count gets high.
 func (s *Service) codeFailed(key string, now time.Time) {
 	if s.limits.codeFailed(key, now) {
-		s.log.Warn("code_failures_high", "count", globalFailLimit, "window", globalFailWindow.String())
+		s.warnCodeFailures()
 	}
 }
 
-// refuseCode answers an unusable code after charging the per-IP limits.
+func (s *Service) warnCodeFailures() {
+	s.log.Warn("code_failures_high", "count", globalFailLimit, "window", globalFailWindow.String())
+}
+
+// refuseCode answers an unusable code after charging the per-IP limits:
+// a blocked client gets 429 for the rest of its block.
 func (s *Service) refuseCode(w http.ResponseWriter, r *http.Request, event, key string, now time.Time, f *Failure) {
-	if ok, wait := s.limits.allow(key, now); !ok {
+	ok, wait, warn := s.limits.codeRefused(key, now)
+	if warn {
+		s.warnCodeFailures()
+	}
+	if !ok {
 		s.rateLimited(w, r, event, wait)
 		return
 	}
-	if ok, wait := s.limits.codeAllowed(key, now); !ok {
-		s.rateLimited(w, r, event, wait)
-		return
-	}
-	s.codeFailed(key, now)
 	s.refuse(w, r, event, f)
 }
 
