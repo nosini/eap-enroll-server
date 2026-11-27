@@ -153,10 +153,14 @@ func (l *limiter) allow(key string, now time.Time) (bool, time.Duration) {
 	return l.take(l.state(key, now), now)
 }
 
-// take is allow on a client's entry, with l.mu held.
+// take is allow on a client's entry, with l.mu held. Requests read the
+// clock before taking the lock, so now may be a little older than the
+// entry's last update; the bucket then neither refills nor goes back.
 func (l *limiter) take(s *clientState, now time.Time) (bool, time.Duration) {
-	s.tokens = min(l.burst, s.tokens+now.Sub(s.last).Seconds()*postRate)
-	s.last = now
+	if elapsed := now.Sub(s.last); elapsed > 0 {
+		s.tokens = min(l.burst, s.tokens+elapsed.Seconds()*postRate)
+		s.last = now
+	}
 	if s.tokens < 1 {
 		return false, time.Duration((1-s.tokens)/postRate*float64(time.Second)) + time.Second
 	}

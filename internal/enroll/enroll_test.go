@@ -414,6 +414,16 @@ func TestLimiter(t *testing.T) {
 	if ok, _ := l.allow("a", now.Add(7*time.Second)); !ok {
 		t.Error("token not refilled")
 	}
+	// A request that read the clock before the last one neither drains
+	// the bucket nor moves its time back.
+	s := l.clients["a"]
+	tokens, last := s.tokens, s.last
+	if ok, wait := l.allow("a", now); ok || wait > 7*time.Second {
+		t.Errorf("earlier timestamp: ok %v, wait %v", ok, wait)
+	}
+	if s.tokens != tokens || !s.last.Equal(last) {
+		t.Errorf("earlier timestamp changed the bucket: %v at %v, was %v at %v", s.tokens, s.last, tokens, last)
+	}
 	// Wrong codes from all clients only warn, once per window.
 	warned := 0
 	for i := 0; i < globalFailLimit+5; i++ {

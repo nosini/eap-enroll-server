@@ -248,9 +248,10 @@ func (s *Service) warnCodeFailures() {
 }
 
 // refuseCode answers an unusable code after charging the per-IP limits:
-// a blocked client gets 429 for the rest of its block.
-func (s *Service) refuseCode(w http.ResponseWriter, r *http.Request, event, key string, now time.Time, f *Failure) {
-	ok, wait, warn := s.limits.codeRefused(key, now)
+// a blocked client gets 429 for the rest of its block. It reads the clock
+// itself, after the database lookup that found the code unusable.
+func (s *Service) refuseCode(w http.ResponseWriter, r *http.Request, event, key string, f *Failure) {
+	ok, wait, warn := s.limits.codeRefused(key, s.now())
 	if warn {
 		s.warnCodeFailures()
 	}
@@ -282,13 +283,13 @@ func (s *Service) handleDeviceEnroll(w http.ResponseWriter, r *http.Request) {
 		// per-IP limits: they would only lock out the user behind a
 		// shared address.
 	case errors.Is(err, store.ErrCodeInvalid):
-		s.refuseCode(w, r, event, key, now, fail(401, "bad_code", "invalid code", nil))
+		s.refuseCode(w, r, event, key, fail(401, "bad_code", "invalid code", nil))
 		return
 	case errors.Is(err, store.ErrCodeUsed):
-		s.refuseCode(w, r, event, key, now, fail(401, "code_used", "invalid code", nil))
+		s.refuseCode(w, r, event, key, fail(401, "code_used", "invalid code", nil))
 		return
 	case errors.Is(err, store.ErrCodeExpired):
-		s.refuseCode(w, r, event, key, now, fail(401, "code_expired", "invalid code", nil))
+		s.refuseCode(w, r, event, key, fail(401, "code_expired", "invalid code", nil))
 		return
 	default:
 		s.refuse(w, r, event, fail(500, "store_error", "internal error", err))
