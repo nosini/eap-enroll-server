@@ -14,6 +14,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -856,5 +857,62 @@ func TestSupersededChargedToDevice(t *testing.T) {
 	}
 	if r := e.postBurst(e.client(nil), "wifi/simpleenroll", "", []byte("x")); r.status != 401 {
 		t.Errorf("address bucket used: %d", r.status)
+	}
+}
+
+// TestSignAfterDisconnect cancels requests while OpenBao signs: every
+// certificate it signs is still recorded, so the per-device caps hold
+// and the database matches OpenBao.
+func TestSignAfterDisconnect(t *testing.T) {
+	e := newEnv(t)
+	_, devCert := e.enrollDevice("alice")
+	dev, err := e.store.Device(context.Background(), strings.TrimPrefix(devCert.URIs[0].String(), "urn:uuid:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	presented := openbao.SerialText(devCert.SerialNumber)
+	var cancel atomic.Pointer[context.CancelFunc]
+	e.bao.mu.Lock()
+	e.bao.before = func(method, path string) {
+		if c := cancel.Load(); c != nil && strings.Contains(path, "/sign/") {
+			(*c)()
+		}
+	}
+	signedBefore := len(e.bao.issued)
+	e.bao.mu.Unlock()
+
+	for i := 0; i < testMaxValidWifi+2; i++ {
+		der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "x"}}, newKey(t, elliptic.P384()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		csr, err := x509.ParseCertificateRequest(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, c := context.WithCancel(context.Background())
+		cancel.Store(&c)
+		_, err = e.svc.EnrollWifi(ctx, dev, presented, csr)
+		c()
+		if i < testMaxValidWifi && err != nil {
+			t.Errorf("wifi %d with the client gone during signing: %v", i, err)
+		}
+		if i >= testMaxValidWifi {
+			var f *Failure
+			if !errors.As(err, &f) || f.Reason != "too_many_certificates" {
+				t.Errorf("wifi %d over the cap: %v", i, err)
+			}
+		}
+	}
+	e.bao.mu.Lock()
+	signed := e.bao.issued[signedBefore:]
+	e.bao.mu.Unlock()
+	if len(signed) != testMaxValidWifi {
+		t.Errorf("OpenBao signed %d Wi-Fi certificates, want %d", len(signed), testMaxValidWifi)
+	}
+	for _, c := range signed {
+		if _, err := e.store.Certificate(context.Background(), store.KindWifi, openbao.SerialText(c.SerialNumber)); err != nil {
+			t.Errorf("signed certificate %s not recorded: %v", openbao.SerialText(c.SerialNumber), err)
+		}
 	}
 }

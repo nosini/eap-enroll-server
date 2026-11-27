@@ -440,6 +440,11 @@ func (s *Service) sign(ctx context.Context, p profile, dev store.Device, present
 		uri = "urn:uuid:" + dev.ID
 		req.URISANs = uri
 	}
+	// From here on, the client going away cancels nothing: OpenBao may
+	// sign after the client has gone, and an answer cut off then would
+	// leave the certificate unrecorded, outside the per-device caps. The
+	// OpenBao client bounds the request itself.
+	ctx = context.WithoutCancel(ctx)
 	signed, err := s.bao.Sign(ctx, p.mount, p.role, req)
 	if err != nil {
 		// OpenBao may have issued a certificate that can't be used; it
@@ -462,7 +467,7 @@ func (s *Service) sign(ctx context.Context, p profile, dev store.Device, present
 	}
 	// Once signed, the certificate is recorded even if the client has gone
 	// away, so the database matches OpenBao.
-	superseded, err := s.store.AddCertificate(context.WithoutCancel(ctx), store.Certificate{
+	superseded, err := s.store.AddCertificate(ctx, store.Certificate{
 		Serial: serial, Kind: p.kind, DeviceID: dev.ID,
 		Issued: s.now(), NotAfter: signed.Certificate.NotAfter,
 	}, presented)

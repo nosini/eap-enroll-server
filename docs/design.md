@@ -315,6 +315,9 @@ replaces don't count as valid. Over a limit the answer is
 429 with `Retry-After: 3600`. Both caps are also enforced in the
 database transaction that records a certificate, so concurrent requests
 can't exceed them; a certificate issued in that race is revoked again.
+Once the service has asked OpenBao to sign, a client that disconnects
+doesn't cancel the request: every certificate OpenBao signs is recorded
+and counts towards the caps, like one whose answer got lost.
 
 The limiter map holds at most 65536 client keys. Idle entries are swept
 once a minute; when the map is full, one entry is evicted for a new key,
