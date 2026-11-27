@@ -532,6 +532,26 @@ func TestDisabledDeviceCredential(t *testing.T) {
 	}
 }
 
+// TestOpenInvalidVersion checks that a database with a schema version
+// this program can't have written is refused with an error.
+func TestOpenInvalidVersion(t *testing.T) {
+	for _, version := range []int{-1, schemaVersion + 1} {
+		path := filepath.Join(t.TempDir(), "enroll.db")
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, version)); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
+		if s, err := Open(path); err == nil {
+			s.Close()
+			t.Errorf("schema version %d accepted", version)
+		}
+	}
+}
+
 // TestConcurrentOpen opens a database from several connections at once,
 // as the server and an admin command may: each must wait for the others
 // instead of failing, and the database ends up in WAL mode. A new file

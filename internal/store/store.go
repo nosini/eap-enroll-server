@@ -206,6 +206,8 @@ func (s *Store) migrate() error {
 		return nil
 	case version > schemaVersion:
 		return fmt.Errorf("schema version %d is newer than this program (%d)", version, schemaVersion)
+	case version < 0:
+		return fmt.Errorf("invalid schema version %d", version)
 	case version == 0:
 		stmts = schema
 	default:
