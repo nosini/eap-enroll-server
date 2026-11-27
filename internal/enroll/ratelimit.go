@@ -25,7 +25,8 @@ const (
 	deviceBurst = 10
 
 	// Wrong, used or expired codes: a client with codeFailLimit failures
-	// within codeFailWindow is blocked for codeBlock.
+	// within codeFailWindow (any such span, not fixed windows) is blocked
+	// for codeBlock.
 	codeFailLimit  = 5
 	codeFailWindow = 15 * time.Minute
 	codeBlock      = 15 * time.Minute
@@ -48,10 +49,11 @@ const (
 )
 
 type clientState struct {
-	tokens       float64
-	last         time.Time
-	fails        int
-	failStart    time.Time
+	tokens float64
+	last   time.Time
+	// failures are the times of the client's last failures since its
+	// last block, at most codeFailLimit.
+	failures     []time.Time
 	blockedUntil time.Time
 }
 
@@ -207,13 +209,13 @@ func (l *limiter) fail(s *clientState, now time.Time) (warn bool) {
 		l.globalWarned = true
 		warn = true
 	}
-	if now.Sub(s.failStart) >= codeFailWindow {
-		s.failStart, s.fails = now, 0
+	if len(s.failures) == codeFailLimit {
+		s.failures = append(s.failures[:0], s.failures[1:]...)
 	}
-	s.fails++
-	if s.fails >= codeFailLimit {
+	s.failures = append(s.failures, now)
+	if len(s.failures) == codeFailLimit && now.Sub(s.failures[0]) < codeFailWindow {
 		s.blockedUntil = now.Add(codeBlock)
-		s.fails = 0
+		s.failures = s.failures[:0]
 	}
 	return warn
 }

@@ -359,8 +359,8 @@ func TestCodeRefused(t *testing.T) {
 			t.Errorf("blocked attempt %d: ok %v, wait %v", i, ok, wait)
 		}
 	}
-	if s.tokens != 0 || !s.last.Equal(now) || s.fails != 0 {
-		t.Errorf("blocked attempts changed the entry: tokens %v, last %v, fails %d", s.tokens, s.last, s.fails)
+	if s.tokens != 0 || !s.last.Equal(now) || len(s.failures) != 0 {
+		t.Errorf("blocked attempts changed the entry: tokens %v, last %v, failures %d", s.tokens, s.last, len(s.failures))
 	}
 	if ok, _ := l.allow("c", later); !ok {
 		t.Error("blocked attempts emptied the bucket")
@@ -373,8 +373,8 @@ func TestCodeRefused(t *testing.T) {
 	if ok, wait, _ := l.codeRefused("d", now); ok || wait <= 0 {
 		t.Errorf("empty bucket: ok %v, wait %v", ok, wait)
 	}
-	if s := l.clients["d"]; s.fails != 0 {
-		t.Errorf("refused attempt counted: fails %d", s.fails)
+	if s := l.clients["d"]; len(s.failures) != 0 {
+		t.Errorf("refused attempt counted: failures %d", len(s.failures))
 	}
 }
 
@@ -445,6 +445,38 @@ func TestLimiter(t *testing.T) {
 	}
 	if warned != 1 {
 		t.Error("global warning not logged again in a new window")
+	}
+}
+
+// TestCodeFailWindow checks that any codeFailLimit failures within
+// codeFailWindow block, also across what used to be the end of a fixed
+// window, and that failures spread wider don't.
+func TestCodeFailWindow(t *testing.T) {
+	blocked := func(l *limiter, key string, now time.Time) bool {
+		return now.Before(l.clients[key].blockedUntil)
+	}
+	t0 := time.Now()
+	l := newLimiter(postBurst)
+	l.codeFailed("a", t0)
+	for range 3 {
+		l.codeFailed("a", t0.Add(codeFailWindow-time.Second))
+	}
+	// The review's case: 1 + 3 + 4 failures within a second of the end of
+	// the fixed window the first one started.
+	for range 4 {
+		l.codeFailed("a", t0.Add(codeFailWindow))
+	}
+	if !blocked(l, "a", t0.Add(codeFailWindow)) {
+		t.Error("8 failures around the end of a window: not blocked")
+	}
+
+	l = newLimiter(postBurst)
+	for i := range codeFailLimit + 3 {
+		now := t0.Add(time.Duration(i) * codeFailWindow / (codeFailLimit - 1))
+		l.codeFailed("b", now)
+		if blocked(l, "b", now) {
+			t.Fatalf("failure %d, a quarter window apart: blocked", i)
+		}
 	}
 }
 

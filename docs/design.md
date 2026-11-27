@@ -284,8 +284,8 @@ In memory, for unauthenticated requests, per client IP address (IPv6 per
 
 - Every POST without a usable one-time code: token bucket, 10 per minute,
   burst 5.
-- Wrong, used or expired codes: 5 within 15 minutes block the client for
-  15 minutes. While blocked, a client's wrong codes get 429 with the
+- Wrong, used or expired codes: 5 within any 15 minutes block the client
+  for 15 minutes. While blocked, a client's wrong codes get 429 with the
   rest of the block as `Retry-After`; they take no token from its bucket
   and don't count as failures. Checking the block, taking the token and
   counting the failure are one step, so concurrent requests can't get
