@@ -599,7 +599,7 @@ func attestationApplicationID(software, hardware map[int]asn1.RawValue) (applica
 	for len(b) > 0 {
 		var info struct {
 			PackageName []byte
-			Version     int
+			Version     int64 // getLongVersionCode, 64 bits since API 28
 		}
 		if b, err = asn1.Unmarshal(b, &info); err != nil {
 			return applicationID{}, fmt.Errorf("package information: %w", err)

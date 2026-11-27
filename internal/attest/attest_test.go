@@ -138,6 +138,11 @@ func integer(n int) []byte {
 	return b
 }
 
+func integer64(n int64) []byte {
+	b, _ := asn1.Marshal(n)
+	return b
+}
+
 func enumerated(n int) []byte {
 	b, _ := asn1.Marshal(asn1.Enumerated(n))
 	return b
@@ -188,13 +193,13 @@ func rootOfTrustDER(key []byte, locked bool, state int) []byte {
 	return sequence(octets(key), boolean(locked), enumerated(state))
 }
 
-func applicationIDDER(pkg string, version int, digests ...[]byte) []byte {
+func applicationIDDER(pkg string, version int64, digests ...[]byte) []byte {
 	var signatures [][]byte
 	for _, d := range digests {
 		signatures = append(signatures, octets(d))
 	}
 	return sequence(
-		setOf(sequence(octets([]byte(pkg)), integer(version))),
+		setOf(sequence(octets([]byte(pkg)), integer64(version))),
 		setOf(signatures...),
 	)
 }
@@ -421,6 +426,20 @@ func TestVerifyPolicy(t *testing.T) {
 		}
 		if res.SecurityLevel != "StrongBox" {
 			t.Errorf("security level %q", res.SecurityLevel)
+		}
+	})
+
+	// A version code with versionCodeMajor set needs more than 32 bits,
+	// also on a 32-bit server.
+	t.Run("64-bit app version", func(t *testing.T) {
+		kd := goodDescription(challenge)
+		kd.software = setField(kd.software, authAttestationApplication,
+			octets(applicationIDDER("org.example.eapenroll", 1<<32|1, appDigest[:])))
+		f := newFixture(t, kd)
+		f.policy.AppPackage = "org.example.eapenroll"
+		f.policy.AppSigningCerts = []string{hex.EncodeToString(appDigest[:])}
+		if _, err := Verify(f.chain, f.key.Public(), challenge, f.policy, nil, time.Now()); err != nil {
+			t.Error(err)
 		}
 	})
 
