@@ -836,6 +836,26 @@ func TestConfirmWifi(t *testing.T) {
 	if r := e.post(e.client(nil), "wifi/confirm", "", []byte(colon)); r.status != 401 {
 		t.Errorf("confirm without client cert: %d", r.status)
 	}
+
+	// An expired one: refused, and nothing is revoked. Called directly,
+	// since the device credential has expired by then too.
+	dev, err := e.store.Device(context.Background(), strings.TrimPrefix(devTLS.Leaf.URIs[0].String(), "urn:uuid:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := e.post(c, "wifi/simpleenroll", "", csrBody(t, newKey(t, elliptic.P384()), "x"))
+	if r.status != 200 {
+		t.Fatalf("wifi: %d", r.status)
+	}
+	e.advance(wifi[2].NotAfter.Sub(e.time()) + time.Hour)
+	err = e.svc.ConfirmWifi(context.Background(), dev, openbao.SerialText(r.certs[0].SerialNumber))
+	var f *Failure
+	if !errors.As(err, &f) || f.Status != 400 || f.Reason != "expired_serial" {
+		t.Errorf("confirm expired: %v", err)
+	}
+	if n := len(e.bao.revoked["pki-radius"]); n != 2 {
+		t.Errorf("revocations after confirming an expired certificate %d, want 2", n)
+	}
 }
 
 func TestWifiProfile(t *testing.T) {

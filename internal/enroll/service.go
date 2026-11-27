@@ -781,6 +781,11 @@ func (s *Service) ConfirmWifi(ctx context.Context, dev store.Device, serial stri
 	if cert.Revoked != nil {
 		return fail(400, "revoked_serial", "certificate is revoked", nil)
 	}
+	// An expired certificate can't be the one the phone connects with;
+	// confirming it could revoke an older one that is still valid.
+	if !s.now().Before(cert.NotAfter) {
+		return fail(400, "expired_serial", "certificate is expired", nil)
+	}
 	if err := s.revokeOlder(ctx, dev, store.KindWifi, serial); err != nil {
 		return fail(502, "openbao_error", "certificate authority unavailable", err)
 	}
