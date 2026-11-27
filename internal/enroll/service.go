@@ -559,9 +559,12 @@ func (s *Service) Authenticate(ctx context.Context, verified [][]*x509.Certifica
 		return dev, "", fail(401, "expired_cert", "client certificate expired", nil)
 	}
 	// Marks the credential used and supersedes the older ones, checking
-	// again in the transaction that it isn't superseded itself.
+	// again in the transaction that the device is enabled and the
+	// credential isn't superseded itself.
 	err = s.store.UseCredential(ctx, dev.ID, serial, s.now())
 	switch {
+	case errors.Is(err, store.ErrDeviceDisabled):
+		return dev, "", fail(403, "device_disabled", "device is disabled", nil)
 	case errors.Is(err, store.ErrSuperseded):
 		// Superseded since it was read above: read it again for when.
 		if cert, err = s.store.Certificate(ctx, store.KindDevice, serial); err != nil {
@@ -588,23 +591,33 @@ func (s *Service) Authenticate(ctx context.Context, verified [][]*x509.Certifica
 // superseded: the phone may still have it open (keep-alive, HTTP/2)
 // after switching to the renewed credential. That request is refused
 // with 401 credential_superseded, and the phone reconnects.
+//
+// dev was read before the credential; if the device has been disabled
+// since (`eap-enroll disable` also revokes the credential), that isn't
+// reuse. Disabling it here checks that in the same transaction.
 func (s *Service) credentialReuse(ctx context.Context, dev store.Device, cert store.Certificate) error {
 	if opened, ok := connOpened(ctx); ok && cert.Superseded != nil && opened.Unix() <= cert.Superseded.Unix() {
 		return fail(401, "credential_superseded", "client certificate was replaced; reconnect with the current one", nil)
 	}
+	ctx = context.WithoutCancel(ctx)
+	now := s.now()
+	disabled, already, err := s.store.DisableDevice(ctx, dev.ID, now)
+	if err != nil {
+		// Not disabled: the next use of the credential tries again.
+		s.log.Error("credential_reuse", "device", dev.ID, "username", dev.Username,
+			"label", dev.Label, "serial", cert.Serial)
+		s.log.Error("disable_failed", "device", dev.ID, "error", err.Error())
+		return fail(500, "store_error", "internal error", err)
+	}
+	if already {
+		return fail(403, "device_disabled", "device is disabled", nil)
+	}
 	s.log.Error("credential_reuse", "device", dev.ID, "username", dev.Username,
 		"label", dev.Label, "serial", cert.Serial)
-	remaining, err := s.DisableDevice(context.WithoutCancel(ctx), dev.ID)
-	var revErr *RevocationError
-	switch {
-	case errors.As(err, &revErr):
+	if remaining, err := s.revokeDisabled(ctx, disabled, now); err != nil {
 		// The device is disabled; an admin reruns `eap-enroll disable`
 		// to revoke the rest.
 		s.log.Error("revoke_failed", "device", dev.ID, "serials", remaining, "error", err.Error())
-	case err != nil:
-		// Not disabled: the next use of the credential tries again.
-		s.log.Error("disable_failed", "device", dev.ID, "error", err.Error())
-		return fail(500, "store_error", "internal error", err)
 	}
 	return fail(403, "credential_reuse", "device is disabled", nil)
 }
@@ -656,12 +669,17 @@ func (e *RevocationError) Unwrap() error { return e.Err }
 // with a *RevocationError; running it again retries them.
 func (s *Service) DisableDevice(ctx context.Context, id string) ([]string, error) {
 	now := s.now()
-	dev, err := s.store.DisableDevice(ctx, id, now)
+	dev, _, err := s.store.DisableDevice(ctx, id, now)
 	if err != nil {
 		return nil, err
 	}
+	return s.revokeDisabled(ctx, dev, now)
+}
+
+// revokeDisabled is DisableDevice once the device is disabled.
+func (s *Service) revokeDisabled(ctx context.Context, dev store.Device, now time.Time) ([]string, error) {
 	s.log.Info("device_disabled", "device", dev.ID, "username", dev.Username, "label", dev.Label)
-	certs, err := s.store.UnrevokedCertificates(ctx, id, now)
+	certs, err := s.store.UnrevokedCertificates(ctx, dev.ID, now)
 	if err != nil {
 		return nil, &RevocationError{Err: err}
 	}

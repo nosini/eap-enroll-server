@@ -29,8 +29,9 @@ the phone's keystore and that only this service trusts.
 - TLS verification alone isn't enough: a client certificate is accepted
   only if its serial is recorded in the service's database as a device
   credential of that device, not revoked or superseded, and the device
-  is enabled. Disabling and superseding therefore take effect
-  immediately, without waiting for OpenBao or a CRL.
+  is enabled, checked in the transaction that records the credential's
+  use. Disabling and superseding therefore take effect immediately,
+  without waiting for OpenBao or a CRL.
 - A device credential is rotated like a refresh token. The database
   marks a credential superseded when a newer one of the device is first
   used, or when a renewal with the same credential replaces it before
@@ -38,6 +39,9 @@ the phone's keystore and that only this service trusts.
   device is still enabled, the device is disabled: either a copy of the
   credential exists or the app kept using the old one against the
   protocol. Both can't be told apart, so the service assumes a copy.
+  (Disabling checks that the device is still enabled in the same
+  transaction, so a device `eap-enroll disable` disabled meanwhile gets
+  403 `device_disabled`, not a reuse alarm.)
   The owner needs a new code, and the copy stops working. The exception
   is a connection accepted before the credential was superseded (or in
   the same second, as times are stored in seconds): the

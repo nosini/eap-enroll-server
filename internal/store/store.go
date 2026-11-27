@@ -280,12 +280,16 @@ func (s *Store) DeleteDevice(ctx context.Context, id string) error {
 
 // Device returns a device by ID.
 func (s *Store) Device(ctx context.Context, id string) (Device, error) {
+	return readDevice(ctx, s.db, id)
+}
+
+func readDevice(ctx context.Context, q queryer, id string) (Device, error) {
 	var (
 		d        Device
 		created  int64
 		disabled sql.NullInt64
 	)
-	err := s.db.QueryRowContext(ctx,
+	err := q.QueryRowContext(ctx,
 		`SELECT id, username, label, created, disabled FROM devices WHERE id = ?`, id).
 		Scan(&d.ID, &d.Username, &d.Label, &created, &disabled)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -429,15 +433,23 @@ func readCertificate(ctx context.Context, q queryer, kind, serial string) (Certi
 // UseCredential records that a device credential authenticated at now:
 // it is marked used, and the device's older credentials are marked
 // superseded, so presenting one of them later is reuse. In the same
-// transaction it fails with ErrSuperseded if the credential itself was
-// superseded or revoked meanwhile, and with ErrNotFound if it isn't one
-// of the device's credentials.
+// transaction it fails with ErrDeviceDisabled if the device was disabled
+// meanwhile, with ErrSuperseded if the credential itself was superseded
+// or revoked meanwhile, and with ErrNotFound if it isn't one of the
+// device's credentials.
 func (s *Store) UseCredential(ctx context.Context, deviceID, serial string, now time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	dev, err := readDevice(ctx, tx, deviceID)
+	if err != nil {
+		return err
+	}
+	if dev.Disabled != nil {
+		return ErrDeviceDisabled
+	}
 	c, err := readCertificate(ctx, tx, KindDevice, serial)
 	if err != nil {
 		return err
@@ -504,20 +516,27 @@ func (s *Store) SupersededCertificates(ctx context.Context, deviceID string, now
 	return scanCertificates(rows)
 }
 
-// DisableDevice marks a device disabled (keeping an earlier time if it
-// already was) and returns it.
-func (s *Store) DisableDevice(ctx context.Context, id string, now time.Time) (Device, error) {
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE devices SET disabled = coalesce(disabled, ?) WHERE id = ?`, unix(now), id)
+// DisableDevice marks a device disabled and returns it. already reports
+// that it was disabled before; it then keeps its earlier time.
+func (s *Store) DisableDevice(ctx context.Context, id string, now time.Time) (dev Device, already bool, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return Device{}, err
+		return Device{}, false, err
 	}
-	if n, err := res.RowsAffected(); err != nil {
-		return Device{}, err
-	} else if n == 0 {
-		return Device{}, ErrNotFound
+	defer tx.Rollback()
+	dev, err = readDevice(ctx, tx, id)
+	if err != nil {
+		return Device{}, false, err
 	}
-	return s.Device(ctx, id)
+	if dev.Disabled != nil {
+		return dev, true, nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE devices SET disabled = ? WHERE id = ?`, unix(now), id); err != nil {
+		return Device{}, false, err
+	}
+	disabled := fromUnix(unix(now))
+	dev.Disabled = &disabled
+	return dev, false, tx.Commit()
 }
 
 // UnrevokedCertificates lists a device's certificates that are neither

@@ -749,3 +749,42 @@ func TestSupersededBeforeSigning(t *testing.T) {
 		t.Errorf("OpenBao signed %d times", n)
 	}
 }
+
+// A superseded credential of a device that `eap-enroll disable` disabled
+// after Authenticate read the device isn't reuse: the answer is 403
+// device_disabled, without a credential_reuse alarm or second disable.
+func TestReuseCheckAfterAdminDisable(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	oldTLS, oldCert := e.enrollDevice("alice")
+	k := newKey(t, elliptic.P256())
+	r := e.post(e.client(oldTLS), "device/simplereenroll", "", csrBody(t, k, "x"))
+	if r.status != 200 {
+		t.Fatalf("renew: %d %s", r.status, r.body)
+	}
+	if r := e.post(e.client(tlsCert(r.certs, k)), "wifi/confirm", "", []byte("zz")); r.status != 400 {
+		t.Fatalf("renewed credential: %d %s", r.status, r.body)
+	}
+	id := strings.TrimPrefix(oldCert.URIs[0].String(), "urn:uuid:")
+	stale, err := e.store.Device(ctx, id)
+	if err != nil || stale.Disabled != nil {
+		t.Fatalf("device: %+v %v", stale, err)
+	}
+	if _, err := e.svc.DisableDevice(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	cert, err := e.store.Certificate(ctx, store.KindDevice, openbao.SerialText(oldCert.SerialNumber))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = e.svc.credentialReuse(ctx, stale, cert)
+	if f, ok := err.(*Failure); !ok || f.Status != 403 || f.Reason != "device_disabled" {
+		t.Errorf("reuse check after disable: %v", err)
+	}
+	if n := e.events("credential_reuse"); n != 0 {
+		t.Errorf("credential_reuse logged %d times", n)
+	}
+	if n := e.events("device_disabled"); n != 1 {
+		t.Errorf("device_disabled logged %d times", n)
+	}
+}

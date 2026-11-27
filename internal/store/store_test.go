@@ -162,7 +162,7 @@ func TestPruneDevices(t *testing.T) {
 	}
 	disable := func(d Device) {
 		t.Helper()
-		if _, err := s.DisableDevice(ctx, d.ID, now); err != nil {
+		if _, _, err := s.DisableDevice(ctx, d.ID, now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -426,7 +426,7 @@ func TestCheckIssueOtherDevice(t *testing.T) {
 	}, "a"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("another device's credential: %v", err)
 	}
-	if _, err := s.DisableDevice(ctx, devs[0].ID, now); err != nil {
+	if _, _, err := s.DisableDevice(ctx, devs[0].ID, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.CheckIssue(ctx, devs[0].ID, KindWifi, "a", now); !errors.Is(err, ErrDeviceDisabled) {
@@ -484,5 +484,43 @@ func TestMigrateFromVersion1(t *testing.T) {
 	var version int
 	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != schemaVersion {
 		t.Errorf("version %d %v", version, err)
+	}
+}
+
+// UseCredential checks in its transaction that the device is enabled, and
+// DisableDevice reports whether it already was disabled.
+func TestDisabledDeviceCredential(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	hash := []byte("code-hash")
+	if err := s.CreateCode(ctx, hash, "alice", "Phone", now, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	dev, err := s.UseCode(ctx, hash, "00000000-0000-4000-8000-000000000014", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddCertificate(ctx, Certificate{
+		Serial: "a", Kind: KindDevice, DeviceID: dev.ID, Issued: now, NotAfter: now.Add(time.Hour),
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	d, already, err := s.DisableDevice(ctx, dev.ID, now)
+	if err != nil || already || d.Disabled == nil || d.Disabled.Unix() != now.Unix() {
+		t.Fatalf("disable: %+v %v %v", d, already, err)
+	}
+	if err := s.UseCredential(ctx, dev.ID, "a", now); !errors.Is(err, ErrDeviceDisabled) {
+		t.Errorf("credential of a disabled device: %v", err)
+	}
+	if c, err := s.Certificate(ctx, KindDevice, "a"); err != nil || c.Used != nil {
+		t.Errorf("credential of a disabled device marked used: %+v %v", c, err)
+	}
+	d, already, err = s.DisableDevice(ctx, dev.ID, now.Add(time.Hour))
+	if err != nil || !already || d.Disabled == nil || d.Disabled.Unix() != now.Unix() {
+		t.Errorf("disable again: %+v %v %v", d, already, err)
+	}
+	if _, _, err := s.DisableDevice(ctx, "00000000-0000-4000-8000-000000000015", now); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown device: %v", err)
 	}
 }
