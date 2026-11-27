@@ -74,9 +74,10 @@ the phone's keystore and that only this service trusts.
   (fingerprint), not on first use.
 - The username in a certificate always comes from the service's records
   (from the one-time code), never from the CSR. Users must be enabled in
-  the FreeRADIUS user-groups map (any group except `disabled`) when the
-  code is created, at every enrollment, and on every authenticated
-  request.
+  the FreeRADIUS user-groups map when the code is created, at every
+  enrollment, and on every authenticated request: their group must be a
+  non-empty string other than `disabled`, compared ignoring case and
+  surrounding spaces, so `""` or `Disabled ` count as disabled.
 
 ## Flow
 

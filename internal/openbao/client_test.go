@@ -12,11 +12,14 @@ import (
 )
 
 func TestEnabledUser(t *testing.T) {
-	groups := map[string]any{"Alice": "staff", "bob": "disabled", "carol": 3}
+	groups := map[string]any{
+		"Alice": "staff", "bob": "disabled", "carol": 3,
+		"d1": "", "d2": "   ", "d3": "Disabled", "d4": "DISABLED", "d5": "disabled ", "d6": nil,
+	}
 	if name, err := enabledUser(groups, "alice"); err != nil || name != "Alice" {
 		t.Errorf("alice: %q %v", name, err)
 	}
-	for _, user := range []string{"bob", "BOB", "carol", "dave", ""} {
+	for _, user := range []string{"bob", "BOB", "carol", "dave", "", "d1", "d2", "d3", "d4", "d5", "d6"} {
 		if _, err := enabledUser(groups, user); !errors.Is(err, ErrUserNotEnabled) {
 			t.Errorf("%q: %v", user, err)
 		}

@@ -428,7 +428,11 @@ func enabledUser(groups map[string]any, username string) (string, error) {
 		if !strings.EqualFold(name, username) {
 			continue
 		}
-		if g, ok := group.(string); !ok || g == disabledGroup {
+		// Fail closed on anything but a clear group name: an emptied
+		// group, or "disabled" typed with other case or spaces.
+		g, ok := group.(string)
+		g = strings.TrimSpace(g)
+		if !ok || g == "" || strings.EqualFold(g, disabledGroup) {
 			return "", ErrUserNotEnabled
 		}
 		return name, nil
