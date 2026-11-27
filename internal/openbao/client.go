@@ -331,16 +331,28 @@ func (c *Client) revokeToken(ctx context.Context, token string) {
 }
 
 // Close waits for a login in progress, so its token isn't left behind,
-// and revokes the current token. The client logs in again if it is used
-// afterwards.
+// and revokes the current token. It doesn't wait for best-effort
+// revocation of already-replaced tokens, so a slow one can't keep the
+// current token from being revoked. The client logs in again if it is
+// used afterwards.
 func (c *Client) Close(ctx context.Context) error {
-	if err := c.wait(ctx); err != nil {
-		return fmt.Errorf("openbao: waiting for a login: %w", err)
+	var token string
+	for {
+		c.mu.Lock()
+		call := c.login
+		if call == nil {
+			token = c.token
+			c.token = ""
+			c.mu.Unlock()
+			break
+		}
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+		case <-ctx.Done():
+			return fmt.Errorf("openbao: waiting for a login: %w", ctx.Err())
+		}
 	}
-	c.mu.Lock()
-	token := c.token
-	c.token = ""
-	c.mu.Unlock()
 	if token == "" {
 		return nil
 	}

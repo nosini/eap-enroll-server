@@ -287,3 +287,77 @@ func TestRelogin(t *testing.T) {
 	}
 	check("after Close", 3, "", "t1", "t2", "t3")
 }
+
+// TestCloseDoesNotWaitForOldRevoke checks that a slow best-effort
+// revocation of a replaced token doesn't stop Close from revoking the
+// current token within its deadline.
+func TestCloseDoesNotWaitForOldRevoke(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		logins         int
+		revoked        []string
+		oldRevokeStart = make(chan struct{}, 1)
+		oldRevokeDone  = make(chan struct{})
+	)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := r.Header.Get("X-Vault-Token")
+		switch r.URL.Path {
+		case "/v1/auth/approle/login":
+			mu.Lock()
+			logins++
+			n := logins
+			mu.Unlock()
+			fmt.Fprintf(w, `{"auth":{"client_token":"t%d","lease_duration":1200}}`, n)
+		case "/v1/auth/token/revoke-self":
+			if token == "t1" {
+				select {
+				case oldRevokeStart <- struct{}{}:
+				default:
+				}
+				<-oldRevokeDone
+			}
+			mu.Lock()
+			revoked = append(revoked, token)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case "/v1/kv/data/groups":
+			json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"data": map[string]any{"alice": "staff"}}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv)
+	var clock sync.Mutex
+	now := time.Now()
+	c.now = func() time.Time { clock.Lock(); defer clock.Unlock(); return now }
+	ctx := context.Background()
+
+	if _, err := c.EnabledUser(ctx, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	clock.Lock()
+	now = now.Add(16*time.Minute + time.Second)
+	clock.Unlock()
+	if _, err := c.EnabledUser(ctx, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	<-oldRevokeStart
+
+	// t1's best-effort revocation is hung; Close must still revoke t2 promptly.
+	short, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := c.Close(short); err != nil {
+		t.Fatalf("Close while old token revoke hangs: %v", err)
+	}
+	mu.Lock()
+	got := slices.Clone(revoked)
+	mu.Unlock()
+	if !slices.Equal(got, []string{"t2"}) {
+		t.Errorf("revoked = %v, want [t2]", got)
+	}
+	close(oldRevokeDone)
+	if err := c.wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
