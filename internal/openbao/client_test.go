@@ -5,10 +5,15 @@
 package openbao
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"math/big"
 	"testing"
+	"time"
 )
 
 func TestEnabledUser(t *testing.T) {
@@ -68,5 +73,48 @@ func TestSerialFromAnswer(t *testing.T) {
 		if got := serialFromAnswer(tc.serial, tc.parsed); got != tc.want {
 			t.Errorf("serialFromAnswer(%q, %d certificates) = %q, want %q", tc.serial, len(tc.parsed), got, tc.want)
 		}
+	}
+}
+
+// TestParsePEMCertificates checks that only PEM certificates and
+// whitespace are accepted, and that what parsed is returned on an error.
+func TestParsePEMCertificates(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(0x1234), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	corrupt := "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n"
+	truncated := cert[:len(cert)/2]
+
+	if certs, err := parsePEMCertificates("\n" + cert + cert + "\n"); err != nil || len(certs) != 2 {
+		t.Errorf("two certificates: %d %v", len(certs), err)
+	}
+	for name, in := range map[string]string{
+		"trailing garbage":     cert + "garbage",
+		"truncated second":     cert + truncated,
+		"corrupt second":       cert + corrupt,
+		"corrupt before":       corrupt + cert,
+		"leading garbage":      "garbage\n" + cert,
+		"garbage between":      cert + "garbage\n" + cert,
+		"private key after it": cert + string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte{1}})),
+	} {
+		certs, err := parsePEMCertificates(in)
+		if err == nil {
+			t.Errorf("%s accepted", name)
+		}
+		if name != "corrupt before" && name != "leading garbage" && len(certs) != 1 {
+			t.Errorf("%s: %d certificates returned with the error", name, len(certs))
+		}
+	}
+	// The leaf's serial is still found when OpenBao's field is missing.
+	certs, _ := parsePEMCertificates(cert + "garbage")
+	if got := serialFromAnswer("", certs); got != "1234" {
+		t.Errorf("serial from a partly parsed answer: %q", got)
 	}
 }

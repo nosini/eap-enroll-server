@@ -436,8 +436,11 @@ func (c *Client) Sign(ctx context.Context, mount, role string, req SignRequest) 
 	}
 	leaf, err := parsePEMCertificates(resp.Data.Certificate)
 	if err != nil || len(leaf) != 1 {
+		if err == nil {
+			err = fmt.Errorf("%d certificates", len(leaf))
+		}
 		return nil, &IssuedError{Serial: serialFromAnswer(resp.Data.SerialNumber, leaf),
-			Err: errors.New("answer has no single certificate")}
+			Err: fmt.Errorf("answer has no single certificate: %w", err)}
 	}
 	chainPEM := resp.Data.CAChain
 	if len(chainPEM) == 0 && resp.Data.IssuingCA != "" {
@@ -532,23 +535,40 @@ func enabledUser(groups map[string]any, username string) (string, error) {
 	return "", ErrUserNotEnabled
 }
 
+// parsePEMCertificates parses PEM certificates and nothing else. On an
+// error it also returns the certificates parsed until then, so a sign
+// answer's serial can still be found to revoke it.
 func parsePEMCertificates(s string) ([]*x509.Certificate, error) {
 	raw := []byte(s)
 	var certs []*x509.Certificate
 	for {
+		// pem.Decode skips text before a block; only whitespace may be
+		// there.
+		raw = bytes.TrimLeft(raw, " \t\r\n")
+		if len(raw) == 0 {
+			break
+		}
+		if !bytes.HasPrefix(raw, []byte("-----BEGIN ")) {
+			return certs, errors.New("PEM data that isn't a certificate")
+		}
 		var block *pem.Block
 		block, raw = pem.Decode(raw)
 		if block == nil {
-			break
+			return certs, errors.New("malformed PEM block")
 		}
 		if block.Type != "CERTIFICATE" {
-			return nil, fmt.Errorf("unexpected PEM block %q", block.Type)
+			return certs, fmt.Errorf("unexpected PEM block %q", block.Type)
 		}
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
-			return nil, err
+			return certs, err
 		}
 		certs = append(certs, cert)
+	}
+	// pem.Decode also skips a corrupt block to return the next good one:
+	// every block must have been parsed.
+	if bytes.Count([]byte(s), []byte("-----BEGIN")) != len(certs) {
+		return certs, errors.New("malformed PEM block")
 	}
 	if len(certs) == 0 {
 		return nil, errors.New("no certificate")
