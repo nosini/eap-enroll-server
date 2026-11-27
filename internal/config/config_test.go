@@ -89,6 +89,8 @@ func TestKeyAttestation(t *testing.T) {
 		"missing roots":      func(a map[string]any) { delete(a, "roots_file") },
 		"no status url":      func(a map[string]any) { delete(a, "status_url") },
 		"http status url":    func(a map[string]any) { a["status_url"] = "http://enroll.example.org/status" },
+		"status url no host": func(a map[string]any) { a["status_url"] = "https:///attestation/status" },
+		"status url #":       func(a map[string]any) { a["status_url"] = "https://android.googleapis.com/attestation/status#" },
 		"invalid boot key":   func(a map[string]any) { a["verified_boot_keys"] = []string{"not-hex"} },
 		"empty boot key":     func(a map[string]any) { a["verified_boot_keys"] = []string{""} },
 		"no app package":     func(a map[string]any) { delete(a, "app_package") },
@@ -137,12 +139,61 @@ func TestLoadErrors(t *testing.T) {
 		"path traversal":  func(v map[string]any) { v["openbao"].(map[string]any)["wifi_mount"] = "../sys" },
 		"same mounts":     func(v map[string]any) { v["openbao"].(map[string]any)["device_mount"] = "pki-radius" },
 		"http openbao":    func(v map[string]any) { v["openbao"].(map[string]any)["address"] = "http://openbao:8200" },
-		"no openbao ca":   func(v map[string]any) { delete(v["openbao"].(map[string]any), "ca_file") },
+		"empty fragment":  func(v map[string]any) { v["public_url"] = "https://enroll.example.org#" },
+		"no host":         func(v map[string]any) { v["public_url"] = "https://:8443" },
+		"empty port":      func(v map[string]any) { v["public_url"] = "https://enroll.example.org:" },
+		"port too large":  func(v map[string]any) { v["public_url"] = "https://enroll.example.org:99999" },
+		"port 0":          func(v map[string]any) { v["public_url"] = "https://enroll.example.org:0" },
+		"upper scheme":    func(v map[string]any) { v["public_url"] = "HTTPS://enroll.example.org" },
+		"openbao no host": func(v map[string]any) { v["openbao"].(map[string]any)["address"] = "https://:8200" },
+		"openbao userinfo": func(v map[string]any) {
+			v["openbao"].(map[string]any)["address"] = "https://u:p@openbao.example.org:8200"
+		},
+		"openbao query": func(v map[string]any) {
+			v["openbao"].(map[string]any)["address"] = "https://openbao.example.org:8200?foo=bar"
+		},
+		"openbao fragment": func(v map[string]any) {
+			v["openbao"].(map[string]any)["address"] = "https://openbao.example.org:8200#frag"
+		},
+		"no openbao ca": func(v map[string]any) { delete(v["openbao"].(map[string]any), "ca_file") },
 	} {
 		dir, v := valid(t)
 		change(v)
 		if _, err := Load(write(t, dir, v)); err == nil {
 			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestCheckHTTPSURL(t *testing.T) {
+	for _, tc := range []struct {
+		raw   string
+		parts URLParts
+	}{
+		{"https://enroll.example.org", 0},
+		{"https://enroll.example.org:8443", 0},
+		{"https://192.0.2.1:8200", 0},
+		{"https://[2001:db8::1]:8200", 0},
+		{"https://openbao.example.org:8200/prefix", URLPath},
+		{"https://android.googleapis.com/attestation/status", URLPath},
+		{"https://status.example.org/list?format=json", URLPath | URLQuery},
+	} {
+		if err := CheckHTTPSURL(tc.raw, tc.parts); err != nil {
+			t.Errorf("%s refused: %v", tc.raw, err)
+		}
+	}
+	for _, tc := range []struct {
+		raw   string
+		parts URLParts
+	}{
+		{"https://enroll.example.org/", 0},
+		{"https://enroll.example.org?a=b", URLPath},
+		{"https://enroll.example.org/x?", URLPath | URLQuery},
+		{"https:enroll.example.org", 0},
+		{"https://[2001:db8::1]:", 0},
+	} {
+		if err := CheckHTTPSURL(tc.raw, tc.parts); err == nil {
+			t.Errorf("%s accepted", tc.raw)
 		}
 	}
 }

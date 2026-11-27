@@ -31,7 +31,7 @@ fields are errors.
 | Field | Meaning |
 | --- | --- |
 | `listen` | Listen address. The service terminates TLS itself, because it needs the client certificate and the client's address. |
-| `public_url` | URL the phones use, `https://host[:port]`, without a path or trailing slash. |
+| `public_url` | URL the phones use, `https://host[:port]`, without a path, trailing slash, query or `#`. |
 | `tls_cert_file`, `tls_key_file` | Server certificate chain and key. The chain must include the `setup_ca_file` certificate. Changed files are picked up within a minute. |
 | `setup_ca_file` | One CA certificate from the server's chain; its fingerprint goes into the QR code and the phone pins it. |
 | `device_ca_file` | The device credential intermediate (`pki-enroll`) only, never the root it shares with other CAs. Self-signed certificates are refused. |
@@ -41,7 +41,7 @@ fields are errors.
 | `wifi_ttl`, `device_ttl` | Certificate lifetimes, sent to OpenBao verbatim as `ttl`. |
 | `wifi_profile` | Optional: `ssid`, `server_domain` (RADIUS server certificate name) and `server_ca_file` (CA of the RADIUS server certificate), served at `wifi/profile`. |
 | `key_attestation` | Optional: require Android hardware key attestation for device credentials. `roots_file` (PEM, required; [deploy/attestation-roots.pem](deploy/attestation-roots.pem) holds Google's current roots), `status_url` (required: Google's public revocation list), `app_package` and `app_signing_certs` (required: the app and its signing certificates, hex SHA-256), `verified_boot_keys` (hex; the only OS keys accepted with `SelfSigned` boot, such as GrapheneOS's; `Verified` boot needs none), `max_patch_age` (optional Go duration, at least `744h`: the oldest security patch level accepted) and `require_strongbox`. Wi-Fi certificates are unaffected. |
-| `openbao.*` | Address, CA file (required: the only CA trusted for OpenBao), optional TLS server name, AppRole role ID and secret ID files, and the mounts, roles and KV path (defaults as in the example). |
+| `openbao.*` | Address (`https://host[:port]`, optionally with a path; no user info, query or `#`), CA file (required: the only CA trusted for OpenBao), optional TLS server name, AppRole role ID and secret ID files, and the mounts, roles and KV path (defaults as in the example). |
 
 [deploy/eap-enroll.service](deploy/eap-enroll.service) is an example
 systemd unit.

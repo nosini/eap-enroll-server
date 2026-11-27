@@ -17,6 +17,8 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -107,6 +109,47 @@ var hostname = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?
 // pathSegment matches a mount, role or KV path: no empty segments, no "..".
 var pathSegment = regexp.MustCompile(`^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$`)
 
+// URLParts says which optional parts CheckHTTPSURL allows.
+type URLParts int
+
+const (
+	URLPath  URLParts = 1 << iota // a path
+	URLQuery                      // a query
+)
+
+// CheckHTTPSURL checks that raw is an https URL with a host name and,
+// if it names a port, a valid one, without user info or fragment, not
+// even an empty "#". A path and a query are only allowed if parts says
+// so, and then a query must not be empty ("?").
+func CheckHTTPSURL(raw string, parts URLParts) error {
+	u, err := url.Parse(raw)
+	switch {
+	case err != nil:
+		return err
+	case !strings.HasPrefix(raw, "https://") || u.Opaque != "":
+		return errors.New("must start with https://")
+	case u.User != nil:
+		return errors.New("must not contain user info")
+	case u.Hostname() == "":
+		return errors.New("must name a host")
+	case strings.Contains(raw, "#"):
+		return errors.New("must not have a fragment")
+	case u.ForceQuery || (u.RawQuery != "" && parts&URLQuery == 0):
+		return errors.New("must not have a query")
+	case (u.Path != "" || u.RawPath != "") && parts&URLPath == 0:
+		return errors.New("must not have a path, not even /")
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return errors.New("has an empty port")
+	}
+	if p := u.Port(); p != "" {
+		if n, err := strconv.Atoi(p); err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("has an invalid port %q", p)
+		}
+	}
+	return nil
+}
+
 // Load reads, defaults and validates a configuration file.
 func Load(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
@@ -172,9 +215,8 @@ func (c *Config) validate() error {
 	need("database", c.Database)
 	// It goes into the QR code verbatim and the client appends
 	// /.well-known/est/..., so not even a trailing slash.
-	if u, err := url.Parse(c.PublicURL); err != nil || u.Scheme != "https" || u.Host == "" ||
-		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Path != "" || u.Opaque != "" {
-		errs = append(errs, errors.New("public_url must be https://host[:port] without path (not even /), query or fragment"))
+	if err := CheckHTTPSURL(c.PublicURL, 0); err != nil {
+		errs = append(errs, fmt.Errorf("public_url must be https://host[:port] without path (not even /), query or fragment: %w", err))
 	}
 	file("tls_cert_file", c.TLSCertFile, false)
 	file("tls_key_file", c.TLSKeyFile, false)
@@ -192,8 +234,10 @@ func (c *Config) validate() error {
 		errs = append(errs, errors.New("code_ttl must be between 1m and 24h"))
 	}
 	o := c.OpenBao
-	if u, err := url.Parse(o.Address); err != nil || u.Scheme != "https" || u.Host == "" {
-		errs = append(errs, errors.New("openbao.address must be an https URL"))
+	// The client sends every request to this URL with /v1/... appended;
+	// user info, a query or a fragment would go along.
+	if err := CheckHTTPSURL(o.Address, URLPath); err != nil {
+		errs = append(errs, fmt.Errorf("openbao.address must be an https URL: %w", err))
 	}
 	// Required: the AppRole secret ID goes to this server at every login,
 	// so it must not be any server with a publicly trusted certificate.
@@ -222,9 +266,8 @@ func (c *Config) validate() error {
 		file("key_attestation.roots_file", a.RootsFile, false)
 		// Required: without the revocation list, chains from leaked
 		// attestation keys that Google has revoked still pass.
-		if u, err := url.Parse(a.StatusURL); err != nil || u.Scheme != "https" ||
-			u.Host == "" || u.User != nil || u.Fragment != "" {
-			errs = append(errs, errors.New("key_attestation.status_url is required and must be an https URL"))
+		if err := CheckHTTPSURL(a.StatusURL, URLPath|URLQuery); err != nil {
+			errs = append(errs, fmt.Errorf("key_attestation.status_url is required and must be an https URL: %w", err))
 		}
 		for i, k := range a.VerifiedBootKeys {
 			if k == "" {
