@@ -102,7 +102,13 @@ const reloginAfter = time.Minute
 
 // New creates a client; it doesn't contact OpenBao yet.
 func New(cfg config.OpenBao) (*Client, error) {
-	base, err := url.Parse(strings.TrimRight(cfg.Address, "/"))
+	// Every login sends the secret ID to this address, and every request
+	// the token: TLS only, and nothing that would go along with them.
+	address := strings.TrimRight(cfg.Address, "/")
+	if err := config.CheckHTTPSURL(address, config.URLPath); err != nil {
+		return nil, fmt.Errorf("openbao: address: %w", err)
+	}
+	base, err := url.Parse(address)
 	if err != nil {
 		return nil, err
 	}

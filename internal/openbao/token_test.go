@@ -107,6 +107,28 @@ func TestTokenRevocation(t *testing.T) {
 	check("after Close", 2, "t1", "t2")
 }
 
+func TestNewRequiresHTTPS(t *testing.T) {
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	defer srv.Close()
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, address := range []string{
+		"http://openbao.example.org:8200",
+		"https://u:p@openbao.example.org:8200",
+		"https://openbao.example.org:8200?x=1",
+		"https://:8200",
+	} {
+		if _, err := New(config.OpenBao{Address: address, CAFile: ca}); err == nil {
+			t.Errorf("New accepted %s", address)
+		}
+	}
+	if _, err := New(config.OpenBao{Address: "https://openbao.example.org:8200/", CAFile: ca}); err != nil {
+		t.Errorf("https address with a trailing slash: %v", err)
+	}
+}
+
 func TestNewRequiresCA(t *testing.T) {
 	if _, err := New(config.OpenBao{Address: "https://openbao.example.org:8200"}); err == nil {
 		t.Error("New accepted a configuration without ca_file")
