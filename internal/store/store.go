@@ -470,7 +470,36 @@ func readCertificate(ctx context.Context, q queryer, kind, serial string) (Certi
 // meanwhile, with ErrSuperseded if the credential itself was superseded
 // or revoked meanwhile, and with ErrNotFound if it isn't one of the
 // device's credentials.
+//
+// Only a credential's first use writes: afterwards its older credentials
+// are superseded already (newer ones have higher rowids), so a used one
+// is checked with a single read, which takes no write lock, and every
+// authenticated request doesn't queue for SQLite's one writer.
 func (s *Store) UseCredential(ctx context.Context, deviceID, serial string, now time.Time) error {
+	var (
+		disabled, used, superseded, revoked sql.NullInt64
+		owner                               sql.NullString
+	)
+	err := s.db.QueryRowContext(ctx,
+		`SELECT d.disabled, c.device_id, c.used, c.superseded, c.revoked
+		 FROM devices d LEFT JOIN certificates c ON c.kind = 'device' AND c.serial = ?
+		 WHERE d.id = ?`,
+		serial, deviceID).Scan(&disabled, &owner, &used, &superseded, &revoked)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return ErrNotFound
+	case err != nil:
+		return err
+	case disabled.Valid:
+		return ErrDeviceDisabled
+	case !owner.Valid || owner.String != deviceID:
+		return ErrNotFound
+	case superseded.Valid || revoked.Valid:
+		return ErrSuperseded
+	case used.Valid:
+		return nil
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

@@ -30,8 +30,9 @@ the phone's keystore and that only this service trusts.
   only if its serial is recorded in the service's database as a device
   credential of that device, not revoked or superseded, and the device
   is enabled, checked in the transaction that records the credential's
-  use. Disabling and superseding therefore take effect immediately,
-  without waiting for OpenBao or a CRL.
+  first use, and afterwards in a single read (which doesn't wait for
+  other writers). Disabling and superseding therefore take effect
+  immediately, without waiting for OpenBao or a CRL.
 - A device credential is rotated like a refresh token. The database
   marks a credential superseded when a newer one of the device is first
   used, or when a renewal with the same credential replaces it before

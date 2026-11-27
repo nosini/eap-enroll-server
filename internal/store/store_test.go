@@ -578,3 +578,74 @@ func TestConcurrentOpen(t *testing.T) {
 		}
 	}
 }
+
+// TestUsedCredentialTakesNoWriteLock checks that authenticating with a
+// credential that was used before doesn't wait for another writer, while
+// the device and credential checks still apply.
+func TestUsedCredentialTakesNoWriteLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "enroll.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	now := time.Now()
+	hash := []byte("code-hash")
+	if err := s.CreateCode(ctx, hash, "alice", "Phone", now, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	dev, err := s.UseCode(ctx, hash, "00000000-0000-4000-8000-000000000007", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, serial := range []string{"a", "b"} {
+		if _, err := s.AddCertificate(ctx, Certificate{
+			Serial: serial, Kind: KindDevice, DeviceID: dev.ID, Issued: now, NotAfter: now.Add(time.Hour),
+		}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.UseCredential(ctx, dev.ID, "a", now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Another connection holds the write lock.
+	other, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	tx, err := other.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	short, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := s.UseCredential(short, dev.ID, "a", now); err != nil || time.Since(start) > time.Second {
+		t.Errorf("used credential while another connection writes: %v after %v", err, time.Since(start))
+	}
+	if err := s.UseCredential(short, dev.ID, "missing", now); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown credential: %v", err)
+	}
+	if err := s.UseCredential(short, "00000000-0000-4000-8000-000000000008", "a", now); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown device: %v", err)
+	}
+	tx.Rollback()
+
+	// Using b supersedes a; a is then refused without a write either.
+	if err := s.UseCredential(ctx, dev.ID, "b", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UseCredential(ctx, dev.ID, "a", now); !errors.Is(err, ErrSuperseded) {
+		t.Errorf("superseded credential: %v", err)
+	}
+	if _, _, err := s.DisableDevice(ctx, dev.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UseCredential(ctx, dev.ID, "b", now); !errors.Is(err, ErrDeviceDisabled) {
+		t.Errorf("disabled device: %v", err)
+	}
+}
