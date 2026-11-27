@@ -15,6 +15,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"errors"
+	"math/big"
 	"net/http"
 	"net/url"
 	"strings"
@@ -371,6 +372,11 @@ func TestCheckIssued(t *testing.T) {
 	if err := checkIssued(issued(otherCA, base(), false), csr, "alice", "", wifi, now); err == nil {
 		t.Error("certificate from another CA accepted")
 	}
+	zero := base()
+	zero.SerialNumber = big.NewInt(0)
+	if err := checkIssued(issued(wifiCA, zero, true), csr, "alice", "", wifi, now); err == nil {
+		t.Error("serial 0 accepted")
+	}
 	if err := checkIssued(issued(wifiCA, withSAN(otherName), true), csr, "alice", "", wifi, now); err == nil {
 		t.Error("otherName SAN accepted")
 	}
@@ -495,6 +501,23 @@ func TestWrongSANFromOpenBao(t *testing.T) {
 	}
 	if len(e.bao.revoked["pki-radius"]) != 1 || e.bao.rotates["pki-radius"] != 1 {
 		t.Errorf("wrong certificate not revoked: %v %v", e.bao.revoked, e.bao.rotates)
+	}
+}
+
+// A certificate with serial 0 can't be recorded or revoked by serial: it
+// is refused, and the device's other certificates stay revocable.
+func TestZeroSerialFromOpenBao(t *testing.T) {
+	e := newEnv(t)
+	devTLS, devCert := e.enrollDevice("alice")
+	e.bao.mutate = func(tmpl *x509.Certificate) { tmpl.SerialNumber = big.NewInt(0) }
+	if r := e.post(e.client(devTLS), "wifi/simpleenroll", "", csrBody(t, newKey(t, elliptic.P384()), "x")); r.status != 502 {
+		t.Errorf("serial 0: %d %s", r.status, r.body)
+	}
+	if _, err := e.store.Certificate(context.Background(), store.KindWifi, ""); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("certificate without a serial recorded: %v", err)
+	}
+	if _, err := e.svc.DisableDevice(context.Background(), strings.TrimPrefix(devCert.URIs[0].String(), "urn:uuid:")); err != nil {
+		t.Errorf("disable after a serial-0 answer: %v", err)
 	}
 }
 

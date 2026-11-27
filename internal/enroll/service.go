@@ -263,6 +263,10 @@ var (
 // the service's own configuration, not from OpenBao's answer.
 func checkIssued(signed *openbao.Signed, csr *x509.CertificateRequest, username, uri string, p profile, now time.Time) error {
 	c := signed.Certificate
+	// The serial is how the certificate is recorded and revoked.
+	if c.SerialNumber == nil || c.SerialNumber.Sign() <= 0 {
+		return errors.New("issued certificate's serial number isn't positive")
+	}
 	if c.Subject.CommonName != username {
 		return fmt.Errorf("issued CN %q, expected %q", c.Subject.CommonName, username)
 	}

@@ -442,6 +442,12 @@ func (c *Client) Sign(ctx context.Context, mount, role string, req SignRequest) 
 		return nil, &IssuedError{Serial: serialFromAnswer(resp.Data.SerialNumber, leaf),
 			Err: fmt.Errorf("answer has no single certificate: %w", err)}
 	}
+	// A serial must be positive (RFC 5280); without one, the certificate
+	// can't be recorded or revoked by serial.
+	if leaf[0].SerialNumber == nil || leaf[0].SerialNumber.Sign() <= 0 {
+		return nil, &IssuedError{Serial: serialFromAnswer(resp.Data.SerialNumber, nil),
+			Err: errors.New("certificate's serial number isn't positive")}
+	}
 	chainPEM := resp.Data.CAChain
 	if len(chainPEM) == 0 && resp.Data.IssuingCA != "" {
 		chainPEM = []string{resp.Data.IssuingCA}

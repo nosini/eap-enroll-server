@@ -61,7 +61,9 @@ func serial(t testing.TB) *big.Int {
 
 func issue(t testing.TB, parent *ca, tmpl *x509.Certificate, pub crypto.PublicKey) *x509.Certificate {
 	t.Helper()
-	tmpl.SerialNumber = serial(t)
+	if tmpl.SerialNumber == nil {
+		tmpl.SerialNumber = serial(t)
+	}
 	if tmpl.NotBefore.IsZero() {
 		tmpl.NotBefore = time.Now().Add(-time.Hour)
 	}
