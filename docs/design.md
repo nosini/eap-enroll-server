@@ -188,7 +188,8 @@ are required with it:
   are not required. The leaf's validity dates are ignored because
   Android's are unreliable; intermediates and the pinned root must be
   valid now.
-- No certificate in the chain may have a serial
+- No certificate in the chain, including the pinned root it ends at and
+  the chain's own copy of that root, may have a serial
   listed as `REVOKED` or `SUSPENDED`. The list is fetched over HTTPS
   (30 s timeout, 10 MiB limit) at startup and every six hours, and
   every five minutes after a failed fetch. An empty list counts as a

@@ -136,7 +136,8 @@ func Verify(chain []*x509.Certificate, pub crypto.PublicKey, challenge []byte, p
 	// even expired, certificate for the same root key. Certificates after
 	// it are ignored, and only the pinned root's validity counts.
 	// Otherwise the last certificate must be signed by a pinned root.
-	var anchor *x509.Certificate
+	// presentedRoot is the chain's own certificate for the root, if any.
+	var anchor, presentedRoot *x509.Certificate
 	for i, c := range chain {
 		root, err := pinnedRoot(p.Roots, now, func(root *x509.Certificate) bool {
 			return bytes.Equal(c.Raw, root.Raw) ||
@@ -149,7 +150,7 @@ func Verify(chain []*x509.Certificate, pub crypto.PublicKey, challenge []byte, p
 			if i == 0 {
 				return res, errors.New("attestation leaf is a pinned root")
 			}
-			anchor, chain = root, chain[:i]
+			anchor, presentedRoot, chain = root, c, chain[:i]
 			break
 		}
 	}
@@ -190,9 +191,16 @@ func Verify(chain []*x509.Certificate, pub crypto.PublicKey, challenge []byte, p
 		if root == nil {
 			return res, errors.New("attestation chain is not signed by a pinned root")
 		}
+		anchor = root
 	}
 
-	if err := status.Check(chain, now); err != nil {
+	// The root is checked against the revocation list too: the pinned one
+	// and the chain's copy of it, whose serials can differ.
+	checked := append([]*x509.Certificate{}, chain...)
+	if presentedRoot != nil {
+		checked = append(checked, presentedRoot)
+	}
+	if err := status.Check(append(checked, anchor), now); err != nil {
 		return res, err
 	}
 

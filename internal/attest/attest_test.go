@@ -274,6 +274,28 @@ func newFixture(t *testing.T, kd keyDesc) fixture {
 	}
 }
 
+// reissue returns another self-signed certificate for root's subject and
+// key. Devices keep the attestation chain from the factory, which can end
+// in an older certificate for the same root key, as Google's RSA root was
+// reissued with the same key.
+func reissue(t *testing.T, root *testCA, notBefore, notAfter time.Time) *x509.Certificate {
+	t.Helper()
+	tmpl := &x509.Certificate{
+		SerialNumber: testSerial(t), Subject: root.cert.Subject,
+		NotBefore: notBefore, NotAfter: notAfter,
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, root.key.Public(), root.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
 func TestVerifyValid(t *testing.T) {
 	challenge := sha256.Sum256([]byte("one-time code"))
 	f := newFixture(t, goodDescription(challenge[:]))
@@ -545,27 +567,6 @@ func TestVerifyChain(t *testing.T) {
 		}
 	})
 
-	// Devices keep the attestation chain from the factory, which can end
-	// in an older certificate for the same root key, as Google's RSA root
-	// was reissued with the same key.
-	reissue := func(t *testing.T, root *testCA, notBefore, notAfter time.Time) *x509.Certificate {
-		t.Helper()
-		tmpl := &x509.Certificate{
-			SerialNumber: testSerial(t), Subject: root.cert.Subject,
-			NotBefore: notBefore, NotAfter: notAfter,
-			IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
-		}
-		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, root.key.Public(), root.key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		c, err := x509.ParseCertificate(der)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return c
-	}
-
 	t.Run("chain ends in an expired copy of a pinned root", func(t *testing.T) {
 		f := newFixture(t, goodDescription(challenge))
 		old := reissue(t, f.root, time.Now().Add(-10*24*time.Hour), time.Now().Add(-24*time.Hour))
@@ -692,6 +693,33 @@ func TestVerifyRevocation(t *testing.T) {
 			}
 		})
 	}
+
+	// The root counts too: the pinned one whether or not the chain
+	// includes it, and the chain's older copy of it.
+	t.Run("revoked root", func(t *testing.T) {
+		f := newFixture(t, goodDescription(challenge))
+		entries := map[string]string{f.root.cert.SerialNumber.Text(16): "REVOKED"}
+		for name, chain := range map[string][]*x509.Certificate{"with root": f.chain, "without root": f.chain[:2]} {
+			_, err := Verify(chain, f.key.Public(), challenge, f.policy, status(entries, true, now), now)
+			if err == nil || !strings.Contains(err.Error(), "is revoked") {
+				t.Errorf("%s: error %v", name, err)
+			}
+		}
+		// Not listed: accepted.
+		if _, err := Verify(f.chain, f.key.Public(), challenge, f.policy, status(map[string]string{"1": "REVOKED"}, true, now), now); err != nil {
+			t.Errorf("unlisted root: %v", err)
+		}
+	})
+	t.Run("revoked copy of the root", func(t *testing.T) {
+		f := newFixture(t, goodDescription(challenge))
+		old := reissue(t, f.root, now.Add(-10*24*time.Hour), now.Add(-24*time.Hour))
+		entries := map[string]string{old.SerialNumber.Text(16): "SUSPENDED"}
+		chain := []*x509.Certificate{f.chain[0], f.inter.cert, old}
+		_, err := Verify(chain, f.key.Public(), challenge, f.policy, status(entries, true, now), now)
+		if err == nil || !strings.Contains(err.Error(), "is suspended") {
+			t.Errorf("error %v", err)
+		}
+	})
 
 	t.Run("suspended leaf", func(t *testing.T) {
 		f := newFixture(t, goodDescription(challenge))
