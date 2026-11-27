@@ -361,7 +361,9 @@ expiry, used), devices (ID, user, label, created, disabled), and issued
 certificates (kind, serial, device, expiry, revoked, and for device
 credentials first use and superseded). The schema has a version and is
 migrated when the service or an admin command opens an older database.
-The server and the admin commands use the same file. Expired codes are deleted at start and
+The server and the admin commands use the same file and wait up to 10
+seconds for each other's locks, also when they open a new or older
+database at the same time. Expired codes are deleted at start and
 hourly; disabled devices only by `eap-enroll prune`.
 
 ## Dependencies

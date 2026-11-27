@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -434,8 +435,10 @@ func TestCheckIssueOtherDevice(t *testing.T) {
 	}
 }
 
-func TestMigrateFromVersion1(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "enroll.db")
+// createVersion1 creates a version 1 database, in the rollback journal
+// mode a new SQLite file has.
+func createVersion1(t *testing.T, path string) {
+	t.Helper()
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
@@ -461,7 +464,11 @@ func TestMigrateFromVersion1(t *testing.T) {
 		}
 	}
 	db.Close()
+}
 
+func TestMigrateFromVersion1(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "enroll.db")
+	createVersion1(t, path)
 	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -522,5 +529,52 @@ func TestDisabledDeviceCredential(t *testing.T) {
 	}
 	if _, _, err := s.DisableDevice(ctx, "00000000-0000-4000-8000-000000000015", now); !errors.Is(err, ErrNotFound) {
 		t.Errorf("unknown device: %v", err)
+	}
+}
+
+// TestConcurrentOpen opens a database from several connections at once,
+// as the server and an admin command may: each must wait for the others
+// instead of failing, and the database ends up in WAL mode. A new file
+// and a version 1 one (which also needs migrating) start in rollback
+// journal mode.
+func TestConcurrentOpen(t *testing.T) {
+	for _, version1 := range []bool{false, true} {
+		for round := range 10 {
+			path := filepath.Join(t.TempDir(), "enroll.db")
+			if version1 {
+				createVersion1(t, path)
+			}
+			errs := make(chan error, 8)
+			var wg sync.WaitGroup
+			for range cap(errs) {
+				wg.Go(func() {
+					s, err := Open(path)
+					if err == nil {
+						err = s.Close()
+					}
+					errs <- err
+				})
+			}
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				if err != nil {
+					t.Errorf("version 1 %v, round %d: %v", version1, round, err)
+				}
+			}
+			s, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mode string
+			var version int
+			if err := s.db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil || mode != "wal" {
+				t.Errorf("version 1 %v, round %d: journal mode %q %v", version1, round, mode, err)
+			}
+			if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != schemaVersion {
+				t.Errorf("version 1 %v, round %d: schema version %d %v", version1, round, version, err)
+			}
+			s.Close()
+		}
 	}
 }
