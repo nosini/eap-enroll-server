@@ -485,8 +485,12 @@ func publicKeyEqual(a, b crypto.PublicKey) bool {
 	return reflect.DeepEqual(a, b)
 }
 
+// parseAuthorizationList splits an AuthorizationList into its fields by
+// tag. Every field is EXPLICIT tagged, so it must be a constructed
+// context-specific element, and each tag may appear only once: a second
+// copy would otherwise silently replace the first.
 func parseAuthorizationList(raw asn1.RawValue) (map[int]asn1.RawValue, error) {
-	if raw.Class != asn1.ClassUniversal || raw.Tag != asn1.TagSequence {
+	if raw.Class != asn1.ClassUniversal || raw.Tag != asn1.TagSequence || !raw.IsCompound {
 		return nil, errors.New("not a SEQUENCE")
 	}
 	fields := make(map[int]asn1.RawValue)
@@ -497,9 +501,13 @@ func parseAuthorizationList(raw asn1.RawValue) (map[int]asn1.RawValue, error) {
 		if rest, err = asn1.Unmarshal(rest, &field); err != nil {
 			return nil, err
 		}
-		if field.Class == asn1.ClassContextSpecific {
-			fields[field.Tag] = field
+		if field.Class != asn1.ClassContextSpecific || !field.IsCompound {
+			return nil, fmt.Errorf("element (class %d, tag %d) is not an explicitly tagged field", field.Class, field.Tag)
 		}
+		if _, dup := fields[field.Tag]; dup {
+			return nil, fmt.Errorf("field %d appears twice", field.Tag)
+		}
+		fields[field.Tag] = field
 	}
 	return fields, nil
 }
@@ -522,7 +530,7 @@ func decodeIntegerSet(field asn1.RawValue) ([]int, error) {
 	if err != nil {
 		return nil, fmt.Errorf("not a SET OF INTEGER: %w", err)
 	}
-	if len(rest) != 0 || set.Class != asn1.ClassUniversal || set.Tag != asn1.TagSet {
+	if len(rest) != 0 || set.Class != asn1.ClassUniversal || set.Tag != asn1.TagSet || !set.IsCompound {
 		return nil, errors.New("not a SET OF INTEGER")
 	}
 	var values []int
@@ -549,13 +557,19 @@ func decodeRootOfTrust(field asn1.RawValue) (rootOfTrust, error) {
 	return rt, nil
 }
 
+// attestationApplicationID decodes the app ID, which Android usually puts
+// in the software-enforced list; some devices put it in the hardware-
+// enforced one. If both have it, they must agree.
 func attestationApplicationID(software, hardware map[int]asn1.RawValue) (applicationID, error) {
-	field, ok := software[authAttestationApplication]
-	if !ok {
-		field, ok = hardware[authAttestationApplication]
-	}
-	if !ok {
+	sw, inSoftware := software[authAttestationApplication]
+	field, inHardware := hardware[authAttestationApplication]
+	switch {
+	case inSoftware && inHardware && !bytes.Equal(sw.FullBytes, field.FullBytes):
+		return applicationID{}, errors.New("software- and hardware-enforced attestation application IDs differ")
+	case !inHardware && !inSoftware:
 		return applicationID{}, errors.New("attestation application ID is missing")
+	case !inHardware:
+		field = sw
 	}
 	var der []byte
 	rest, err := asn1.Unmarshal(field.Bytes, &der)
@@ -576,8 +590,8 @@ func attestationApplicationID(software, hardware map[int]asn1.RawValue) (applica
 	if len(rest) != 0 {
 		return applicationID{}, errors.New("not a SEQUENCE: trailing data")
 	}
-	if raw.PackageInfos.Class != asn1.ClassUniversal || raw.PackageInfos.Tag != asn1.TagSet ||
-		raw.SignatureDigests.Class != asn1.ClassUniversal || raw.SignatureDigests.Tag != asn1.TagSet {
+	if raw.PackageInfos.Class != asn1.ClassUniversal || raw.PackageInfos.Tag != asn1.TagSet || !raw.PackageInfos.IsCompound ||
+		raw.SignatureDigests.Class != asn1.ClassUniversal || raw.SignatureDigests.Tag != asn1.TagSet || !raw.SignatureDigests.IsCompound {
 		return applicationID{}, errors.New("package information or signature digests are not SETs")
 	}
 	var app applicationID

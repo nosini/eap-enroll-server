@@ -206,6 +206,10 @@ are required with it:
 - The leaf has the Android key description extension
   (1.3.6.1.4.1.11129.2.1.17) and no other certificate has it. The
   leaf's public key is the CSR's key.
+- The key description is strict DER where it matters: each
+  authorization list field is an explicitly tagged, constructed element
+  that appears at most once (a second copy could otherwise replace the
+  first), and sets and sequences are constructed.
 - The key description says both attestation and KeyMint security levels
   are TEE or StrongBox (`require_strongbox` needs both StrongBox), the
   challenge matches, and the hardware-enforced list says origin
@@ -238,7 +242,9 @@ are required with it:
   the copy. The app ID comes from the Android OS, not from the secure
   hardware: an unmodified OS fills it in, so another app can't claim it,
   but an OS someone built and relocked with their own key can write any
-  app ID. That is why `SelfSigned` boot needs a pinned key.
+  app ID. That is why `SelfSigned` boot needs a pinned key. Android
+  puts the app ID in the software-enforced list; if a device also puts
+  one in the hardware-enforced list, the two must be the same.
 
 The challenges bind the attestation to the request. `simpleenroll` uses
 the SHA-256 of the one-time code as sent; `simplereenroll` uses the

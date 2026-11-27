@@ -373,6 +373,22 @@ func TestVerifyPolicy(t *testing.T) {
 			p.AppPackage = "org.example.eapenroll"
 			p.AppSigningCerts = []string{hex.EncodeToString(appDigest[:])}
 		}},
+		// A second copy of a field mustn't replace the first.
+		{"duplicate origin", "field 702 appears twice", func(k *keyDesc, _ *Policy) {
+			k.hardware = setField(k.hardware, authOrigin, integer(1))
+			k.hardware = append(k.hardware, field{authOrigin, integer(originCreated)})
+		}},
+		{"primitive purpose SET", "not a SET OF INTEGER", func(k *keyDesc, _ *Policy) {
+			k.hardware = setField(k.hardware, authPurpose, tlv(0x11, integer(purposeSign)))
+		}},
+		{"app IDs differ", "application IDs differ", func(k *keyDesc, p *Policy) {
+			k.software = setField(k.software, authAttestationApplication,
+				octets(applicationIDDER("org.example.eapenroll", 1, appDigest[:])))
+			k.hardware = setField(k.hardware, authAttestationApplication,
+				octets(applicationIDDER("org.example.other", 1, otherDigest[:])))
+			p.AppPackage = "org.example.eapenroll"
+			p.AppSigningCerts = []string{hex.EncodeToString(appDigest[:])}
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -405,6 +421,20 @@ func TestVerifyPolicy(t *testing.T) {
 		}
 		if res.SecurityLevel != "StrongBox" {
 			t.Errorf("security level %q", res.SecurityLevel)
+		}
+	})
+
+	// The same application ID in both lists is fine.
+	t.Run("app ID in both lists", func(t *testing.T) {
+		kd := goodDescription(challenge)
+		app := octets(applicationIDDER("org.example.eapenroll", 1, appDigest[:]))
+		kd.software = setField(kd.software, authAttestationApplication, app)
+		kd.hardware = setField(kd.hardware, authAttestationApplication, app)
+		f := newFixture(t, kd)
+		f.policy.AppPackage = "org.example.eapenroll"
+		f.policy.AppSigningCerts = []string{hex.EncodeToString(appDigest[:])}
+		if _, err := Verify(f.chain, f.key.Public(), challenge, f.policy, nil, time.Now()); err != nil {
+			t.Error(err)
 		}
 	})
 
@@ -829,4 +859,32 @@ func TestVerifyCAConstraints(t *testing.T) {
 			t.Errorf("error %v", err)
 		}
 	})
+}
+
+// TestParseAuthorizationListEncoding checks what DER requires of the list
+// itself and its explicitly tagged fields.
+func TestParseAuthorizationListEncoding(t *testing.T) {
+	origin := contextField(authOrigin, integer(originCreated))
+	for name, der := range map[string][]byte{
+		"primitive SEQUENCE":       tlv(0x10, origin),
+		"primitive field":          sequence(tlv(0x81, integer(1))),
+		"not a context element":    sequence(origin, integer(1)),
+		"field twice":              sequence(origin, origin),
+		"field twice, other value": sequence(origin, contextField(authOrigin, integer(1))),
+	} {
+		var raw asn1.RawValue
+		if _, err := asn1.Unmarshal(der, &raw); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if _, err := parseAuthorizationList(raw); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	var raw asn1.RawValue
+	if _, err := asn1.Unmarshal(sequence(origin), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if fields, err := parseAuthorizationList(raw); err != nil || len(fields) != 1 {
+		t.Errorf("good list: %v %v", fields, err)
+	}
 }
