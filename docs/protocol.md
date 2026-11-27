@@ -194,8 +194,10 @@ that certificate's serial number: `text/plain`, hex, with or without
 colons, any case, at most 256 bytes. The service revokes the device's
 Wi-Fi certificates that were issued before that one and answers `204`.
 Repeating the request is harmless. `400` means the serial isn't a
-current Wi-Fi certificate of this device; `502` means revoking failed
-(retry later).
+current Wi-Fi certificate of this device (`unknown_serial`,
+`revoked_serial`, or `expired_serial` when it expired before it was
+confirmed): don't retry it, but request a new Wi-Fi certificate. `502`
+means revoking failed (retry later).
 
 Until the phone confirms, older Wi-Fi certificates stay valid, so a new
 certificate that doesn't work never leaves the phone without Wi-Fi.
