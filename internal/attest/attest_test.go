@@ -48,6 +48,12 @@ func testSerial(t *testing.T) *big.Int {
 
 func newTestCA(t *testing.T, parent *testCA, name string, extras []pkix.Extension) *testCA {
 	t.Helper()
+	return newTestCAWith(t, parent, name, func(c *x509.Certificate) { c.ExtraExtensions = extras })
+}
+
+// newTestCAWith is newTestCA with change applied to the template.
+func newTestCAWith(t *testing.T, parent *testCA, name string, change func(*x509.Certificate)) *testCA {
+	t.Helper()
 	key := testKey(t)
 	tmpl := &x509.Certificate{
 		SerialNumber:          testSerial(t),
@@ -57,7 +63,9 @@ func newTestCA(t *testing.T, parent *testCA, name string, extras []pkix.Extensio
 		IsCA:                  true,
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-		ExtraExtensions:       extras,
+	}
+	if change != nil {
+		change(tmpl)
 	}
 	signerCert, signerKey := tmpl, crypto.Signer(key)
 	if parent != nil {
@@ -742,6 +750,82 @@ func TestVerifyRevocation(t *testing.T) {
 		f := newFixture(t, goodDescription(challenge))
 		_, err := Verify(f.chain, f.key.Public(), challenge, f.policy, status(nil, true, now.Add(-8*24*time.Hour)), now)
 		if !errors.Is(err, ErrStatusUnavailable) {
+			t.Errorf("error %v", err)
+		}
+	})
+}
+
+// Issuers above the leaf's issuer must not say they can't issue; the
+// leaf's issuer may be an end-entity certificate, as factory attestation
+// (batch) key certificates are.
+func TestVerifyCAConstraints(t *testing.T) {
+	challenge := []byte("challenge")
+	endEntity := func(c *x509.Certificate) {
+		c.IsCA, c.KeyUsage = false, x509.KeyUsageDigitalSignature
+	}
+	noFlags := func(c *x509.Certificate) {
+		c.BasicConstraintsValid, c.IsCA, c.KeyUsage = false, false, 0
+	}
+	pathLenZero := func(c *x509.Certificate) { c.MaxPathLen, c.MaxPathLenZero = 0, true }
+	verify := func(t *testing.T, root *testCA, issuers ...*testCA) error {
+		t.Helper()
+		f := newFixture(t, goodDescription(challenge))
+		chain := []*x509.Certificate{newLeaf(t, issuers[0], f.key.Public(), goodDescription(challenge).encode())}
+		for _, ca := range issuers {
+			chain = append(chain, ca.cert)
+		}
+		chain = append(chain, root.cert)
+		p := f.policy
+		p.Roots = []*x509.Certificate{root.cert}
+		_, err := Verify(chain, f.key.Public(), challenge, p, nil, time.Now())
+		return err
+	}
+
+	t.Run("end-entity leaf issuer", func(t *testing.T) {
+		root := newTestCA(t, nil, "Root", nil)
+		batch := newTestCAWith(t, root, "Batch", endEntity)
+		if err := verify(t, root, batch); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Run("no flags above the leaf issuer", func(t *testing.T) {
+		root := newTestCA(t, nil, "Root", nil)
+		inter := newTestCAWith(t, root, "Intermediate", noFlags)
+		batch := newTestCAWith(t, inter, "Batch", endEntity)
+		if err := verify(t, root, batch, inter); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Run("intermediate path length zero", func(t *testing.T) {
+		root := newTestCA(t, nil, "Root", nil)
+		inter := newTestCAWith(t, root, "Intermediate", pathLenZero)
+		if err := verify(t, root, inter); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, tc := range []struct {
+		name, want string
+		change     func(*x509.Certificate)
+	}{
+		{"CA:FALSE above the leaf issuer", "is not a CA", endEntity},
+		{"key usage without certificate signing above the leaf issuer", "key usage", func(c *x509.Certificate) {
+			c.BasicConstraintsValid, c.IsCA, c.KeyUsage = false, false, x509.KeyUsageDigitalSignature
+		}},
+		{"path length exceeded", "allows 0 intermediates below it", pathLenZero},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := newTestCA(t, nil, "Root", nil)
+			inter := newTestCAWith(t, root, "Intermediate", tc.change)
+			batch := newTestCA(t, inter, "Batch", nil)
+			if err := verify(t, root, batch, inter); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %v", err)
+			}
+		})
+	}
+	t.Run("pinned root path length exceeded", func(t *testing.T) {
+		root := newTestCAWith(t, nil, "Root", pathLenZero)
+		inter := newTestCA(t, root, "Intermediate", nil)
+		if err := verify(t, root, inter); err == nil || !strings.Contains(err.Error(), "pinned root") {
 			t.Errorf("error %v", err)
 		}
 	})

@@ -184,8 +184,14 @@ are required with it:
   pinned root's own validity counts. A chain without such a certificate
   must end in one signed by a pinned root. Each certificate is signed by
   the next, with SHA-256 or stronger (RSA, RSA-PSS, ECDSA) or Ed25519;
-  SHA-1 and older are refused. Attestation chains often lack CA flags, so basic constraints
-  are not required. The leaf's validity dates are ignored because
+  SHA-1 and older are refused. Attestation chains often lack CA flags,
+  so basic constraints and key usage are not required, but where a
+  certificate above the leaf's issuer has them, they must allow it to
+  sign certificates and its path length must hold. The leaf's issuer is
+  exempt: factory chains' attestation (batch) key certificates are
+  `CA:FALSE` with only `digitalSignature`, so whoever holds a batch key
+  under a pinned root can sign attestations; that is why Google's
+  revocation list matters. The leaf's validity dates are ignored because
   Android's are unreliable; intermediates and the pinned root must be
   valid now.
 - No certificate in the chain, including the pinned root it ends at and

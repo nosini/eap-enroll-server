@@ -155,9 +155,8 @@ func Verify(chain []*x509.Certificate, pub crypto.PublicKey, challenge []byte, p
 		}
 	}
 
-	// Attestation chains often lack CA flags, so only signatures are
-	// checked, not basic constraints. CheckSignature still accepts SHA-1,
-	// so weak algorithms are refused here.
+	// CheckSignature still accepts SHA-1, so weak algorithms are refused
+	// here.
 	for i, c := range chain {
 		if !strongSignature[c.SignatureAlgorithm] {
 			return res, fmt.Errorf("attestation certificate %d is signed with %v", i, c.SignatureAlgorithm)
@@ -167,6 +166,13 @@ func Verify(chain []*x509.Certificate, pub crypto.PublicKey, challenge []byte, p
 		child, parent := chain[i], chain[i+1]
 		if err := parent.CheckSignature(child.SignatureAlgorithm, child.RawTBSCertificate, child.Signature); err != nil {
 			return res, fmt.Errorf("attestation certificate %d is not signed by certificate %d: %w", i, i+1, err)
+		}
+	}
+	// The issuers above the one that signed the leaf must be allowed to
+	// issue certificates as far as they say (checkCA).
+	for i := 2; i < len(chain); i++ {
+		if err := checkCA(chain[i], i-1); err != nil {
+			return res, fmt.Errorf("attestation certificate %d %w", i, err)
 		}
 	}
 	// The leaf's dates are unreliable; intermediates must be valid now.
@@ -192,6 +198,9 @@ func Verify(chain []*x509.Certificate, pub crypto.PublicKey, challenge []byte, p
 			return res, errors.New("attestation chain is not signed by a pinned root")
 		}
 		anchor = root
+	}
+	if err := checkCA(anchor, len(chain)-1); err != nil {
+		return res, fmt.Errorf("pinned root %q %w", anchor.Subject, err)
 	}
 
 	// The root is checked against the revocation list too: the pinned one
@@ -430,6 +439,32 @@ func pinnedRoot(roots []*x509.Certificate, now time.Time, match func(*x509.Certi
 		return root, nil
 	}
 	return nil, invalid
+}
+
+// checkCA checks what a certificate that issued an intermediate says
+// about itself; below is the number of intermediates under it, the leaf
+// not counted. Attestation chains often lack basic constraints and key
+// usage, so absent ones are accepted, but present ones must allow it to
+// sign certificates and must not be exceeded.
+//
+// The certificate that signs the leaf isn't checked: in factory-provisioned
+// chains it is the device's attestation (batch) key, which real devices
+// (Pixel 2, Sony Xperia 10 III in Google's keyattestation test data) mark
+// CA:FALSE with only digitalSignature. Google's own verifier checks no CA
+// flags at all.
+func checkCA(c *x509.Certificate, below int) error {
+	if c.BasicConstraintsValid {
+		if !c.IsCA {
+			return errors.New("is not a CA (basic constraints)")
+		}
+		if (c.MaxPathLen > 0 || c.MaxPathLenZero) && below > c.MaxPathLen {
+			return fmt.Errorf("allows %d intermediates below it, the chain has %d", c.MaxPathLen, below)
+		}
+	}
+	if c.KeyUsage != 0 && c.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return errors.New("has a key usage that doesn't allow signing certificates")
+	}
+	return nil
 }
 
 func checkValidity(c *x509.Certificate, now time.Time) error {
