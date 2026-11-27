@@ -71,10 +71,27 @@ type Client struct {
 
 	now func() time.Time
 
+	// mu guards the fields below; it is never held across a request.
 	mu       sync.Mutex
 	token    string
-	expires  time.Time
 	loggedIn time.Time
+	renewAt  time.Time // log in again from here on
+	expires  time.Time // the token's lease ends
+	// login is the login in progress, if any; requests that need a new
+	// token wait for it instead of starting their own.
+	login *loginCall
+	// pending counts background work (a login and revoking the token it
+	// replaced); idle is closed when it drops to 0.
+	pending int
+	idle    chan struct{}
+}
+
+// loginCall is one login, shared by the requests waiting for it. done is
+// closed when token and err are set.
+type loginCall struct {
+	done  chan struct{}
+	token string
+	err   error
 }
 
 // reloginAfter is how old a token must be before a 403 counts as expired
@@ -194,30 +211,111 @@ func (c *Client) raw(ctx context.Context, method, path, token string, body, out 
 // currentToken returns a valid token, logging in when there is none or it
 // is about to expire. failed is a token OpenBao refused: it is replaced
 // unless another request has replaced it already or it is younger than
-// reloginAfter (then the same token comes back). A replaced token is
-// revoked, so it doesn't stay usable until its TTL ends.
+// reloginAfter (then the same token comes back).
+//
+// The login runs in the background, detached from ctx, and is shared by
+// all requests that need it; ctx only bounds how long this request waits
+// for it. The current token stays until a login succeeds; the token it
+// replaces is then revoked, so it doesn't stay usable until its TTL ends.
+// If the login fails, a token that is only due for renewal is still used
+// until its lease ends, unless it is the one OpenBao refused.
 func (c *Client) currentToken(ctx context.Context, failed string) (string, error) {
 	c.mu.Lock()
-	token, old, err := c.loginLocked(ctx, failed)
-	c.mu.Unlock()
-	if old != "" {
-		// Best effort: the old token may be invalid already (that's why a
-		// request failed), and it expires anyway.
-		c.revokeToken(context.WithoutCancel(ctx), old)
+	now := c.now()
+	if c.token != "" && now.Before(c.renewAt) && (c.token != failed || now.Sub(c.loggedIn) < reloginAfter) {
+		token := c.token
+		c.mu.Unlock()
+		return token, nil
 	}
-	return token, err
+	call := c.login
+	if call == nil {
+		call = &loginCall{done: make(chan struct{})}
+		c.login = call
+		c.started()
+		go c.runLogin(context.WithoutCancel(ctx), call)
+	}
+	c.mu.Unlock()
+
+	select {
+	case <-call.done:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	if call.err == nil {
+		return call.token, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.token != "" && c.token != failed && c.now().Before(c.expires) {
+		return c.token, nil
+	}
+	return "", call.err
 }
 
-// loginLocked is currentToken's part under c.mu. It also returns the token
-// it replaced, if any.
-func (c *Client) loginLocked(ctx context.Context, failed string) (token, old string, err error) {
-	valid := c.token != "" && c.now().Before(c.expires)
-	if valid && (c.token != failed || c.now().Sub(c.loggedIn) < reloginAfter) {
-		return c.token, "", nil
+// runLogin performs a shared login, installs its token and then revokes
+// the one it replaced.
+func (c *Client) runLogin(ctx context.Context, call *loginCall) {
+	defer c.finished()
+	token, lease, err := c.logIn(ctx)
+	var old string
+	c.mu.Lock()
+	if err == nil {
+		// Log in again well before the token expires; a token without
+		// a lease (0) is still renewed every few minutes.
+		margin := min(lease/5, 5*time.Minute)
+		if lease <= 0 {
+			lease, margin = 5*time.Minute, 0
+		}
+		old = c.token
+		c.token = token
+		c.loggedIn = c.now()
+		c.renewAt = c.loggedIn.Add(lease - margin)
+		c.expires = c.loggedIn.Add(lease)
 	}
-	old, c.token = c.token, ""
-	token, err = c.login(ctx)
-	return token, old, err
+	c.login = nil
+	call.token, call.err = token, err
+	c.mu.Unlock()
+	close(call.done)
+	if old != "" && old != token {
+		// Best effort: the old token may be invalid already (that's why
+		// a request failed), and it expires anyway.
+		c.revokeToken(ctx, old)
+	}
+}
+
+// started and finished count background work; c.mu must be held for
+// started.
+func (c *Client) started() {
+	if c.pending == 0 {
+		c.idle = make(chan struct{})
+	}
+	c.pending++
+}
+
+func (c *Client) finished() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pending--
+	if c.pending == 0 {
+		close(c.idle)
+	}
+}
+
+// wait waits until no background work is left, or ctx ends.
+func (c *Client) wait(ctx context.Context) error {
+	c.mu.Lock()
+	idle := c.idle
+	pending := c.pending
+	c.mu.Unlock()
+	if pending == 0 {
+		return nil
+	}
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // revokeToken revokes a token with its own revoke-self call; errors are
@@ -226,9 +324,13 @@ func (c *Client) revokeToken(ctx context.Context, token string) {
 	c.raw(ctx, http.MethodPost, "auth/token/revoke-self", token, nil, nil)
 }
 
-// Close revokes the current token. The client logs in again if it is used
+// Close waits for a login in progress, so its token isn't left behind,
+// and revokes the current token. The client logs in again if it is used
 // afterwards.
 func (c *Client) Close(ctx context.Context) error {
+	if err := c.wait(ctx); err != nil {
+		return fmt.Errorf("openbao: waiting for a login: %w", err)
+	}
 	c.mu.Lock()
 	token := c.token
 	c.token = ""
@@ -239,15 +341,15 @@ func (c *Client) Close(ctx context.Context) error {
 	return c.raw(ctx, http.MethodPost, "auth/token/revoke-self", token, nil, nil)
 }
 
-// login logs in with the AppRole and caches the token; c.mu must be held.
-func (c *Client) login(ctx context.Context) (string, error) {
+// logIn logs in with the AppRole and returns the token and its lease.
+func (c *Client) logIn(ctx context.Context) (string, time.Duration, error) {
 	roleID, err := readSecretFile(c.cfg.RoleIDFile)
 	if err != nil {
-		return "", fmt.Errorf("role ID: %w", err)
+		return "", 0, fmt.Errorf("role ID: %w", err)
 	}
 	secretID, err := readSecretFile(c.cfg.SecretIDFile)
 	if err != nil {
-		return "", fmt.Errorf("secret ID: %w", err)
+		return "", 0, fmt.Errorf("secret ID: %w", err)
 	}
 	var resp struct {
 		Auth struct {
@@ -258,22 +360,12 @@ func (c *Client) login(ctx context.Context) (string, error) {
 	err = c.raw(ctx, http.MethodPost, "auth/"+c.cfg.AppRoleMount+"/login", "",
 		map[string]string{"role_id": roleID, "secret_id": secretID}, &resp)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if resp.Auth.ClientToken == "" {
-		return "", errors.New("openbao login: no token in the answer")
+		return "", 0, errors.New("openbao login: no token in the answer")
 	}
-	lease := time.Duration(resp.Auth.LeaseDuration) * time.Second
-	// Log in again well before the token expires; a token without a
-	// lease (0) is still renewed every few minutes.
-	margin := min(lease/5, 5*time.Minute)
-	if lease <= 0 {
-		lease, margin = 5*time.Minute, 0
-	}
-	c.token = resp.Auth.ClientToken
-	c.loggedIn = c.now()
-	c.expires = c.loggedIn.Add(lease - margin)
-	return c.token, nil
+	return resp.Auth.ClientToken, time.Duration(resp.Auth.LeaseDuration) * time.Second, nil
 }
 
 // call sends an authenticated request; on 403 it logs in again once and

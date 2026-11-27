@@ -138,7 +138,12 @@ TTL spelled differently from the policy's): the request fails, and the
 token stays, so requests that are using it aren't cut off. It revokes the
 token it replaces and, when it or an admin command exits, its current
 token, so a leaked token stays usable only as long as the process still
-uses it.
+uses it. The token is replaced only once a login has succeeded: if
+logging in fails while the token is merely due for renewal (a fifth of
+its TTL, at most 5 minutes, before it expires), the service keeps using
+it until it expires. A login runs once for all requests that need it and
+isn't cancelled when the request that started it goes away; a request
+that waits for it gives up at its own deadline.
 
 The service reads the secret ID file at every login, so replacing the
 secret ID needs no restart: before `secret_id_ttl` runs out, write a new

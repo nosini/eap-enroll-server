@@ -54,32 +54,15 @@ func TestTokenRevocation(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-
-	dir := t.TempDir()
-	write := func(name, content string) string {
-		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
-	c, err := New(config.OpenBao{
-		Address:        srv.URL,
-		CAFile:         write("ca.pem", string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}))),
-		RoleIDFile:     write("role-id", "role"),
-		SecretIDFile:   write("secret-id", "secret"),
-		AppRoleMount:   "approle",
-		KVMount:        "kv",
-		UserGroupsPath: "groups",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := newTestClient(t, srv)
 	now := time.Now()
 	c.now = func() time.Time { return now }
 	ctx := context.Background()
 	check := func(step string, wantLogins int, wantRevoked ...string) {
 		t.Helper()
+		if err := c.wait(ctx); err != nil {
+			t.Fatal(err)
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		if logins != wantLogins || !slices.Equal(revoked, wantRevoked) {
@@ -128,4 +111,157 @@ func TestNewRequiresCA(t *testing.T) {
 	if _, err := New(config.OpenBao{Address: "https://openbao.example.org:8200"}); err == nil {
 		t.Error("New accepted a configuration without ca_file")
 	}
+}
+
+// newTestClient returns a client for a test server.
+func newTestClient(t *testing.T, srv *httptest.Server) *Client {
+	t.Helper()
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	c, err := New(config.OpenBao{
+		Address:        srv.URL,
+		CAFile:         write("ca.pem", string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}))),
+		RoleIDFile:     write("role-id", "role"),
+		SecretIDFile:   write("secret-id", "secret"),
+		AppRoleMount:   "approle",
+		KVMount:        "kv",
+		UserGroupsPath: "groups",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// TestRelogin checks what happens around a login that is cancelled,
+// fails or hangs: the current token stays until a login succeeds, is
+// revoked only once it has been replaced, and a hanging login blocks
+// neither other requests nor Close beyond their own contexts.
+func TestRelogin(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		logins    int
+		failLogin bool
+		hang      chan struct{} // a login waits for it to be closed
+		revoked   []string
+	)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		token := r.Header.Get("X-Vault-Token")
+		switch r.URL.Path {
+		case "/v1/auth/approle/login":
+			h := hang
+			mu.Unlock()
+			if h != nil {
+				<-h
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if failLogin {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			logins++
+			fmt.Fprintf(w, `{"auth":{"client_token":"t%d","lease_duration":1200}}`, logins)
+		case "/v1/auth/token/revoke-self":
+			defer mu.Unlock()
+			revoked = append(revoked, token)
+			w.WriteHeader(http.StatusNoContent)
+		case "/v1/kv/data/groups":
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"data": map[string]any{"alice": "staff"}}})
+		default:
+			mu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv)
+	var clock sync.Mutex
+	now := time.Now()
+	c.now = func() time.Time { clock.Lock(); defer clock.Unlock(); return now }
+	advance := func(d time.Duration) { clock.Lock(); defer clock.Unlock(); now = now.Add(d) }
+	ctx := context.Background()
+	check := func(step string, wantLogins int, wantToken string, wantRevoked ...string) {
+		t.Helper()
+		if err := c.wait(ctx); err != nil {
+			t.Fatal(err)
+		}
+		c.mu.Lock()
+		token := c.token
+		c.mu.Unlock()
+		mu.Lock()
+		defer mu.Unlock()
+		if logins != wantLogins || token != wantToken || !slices.Equal(revoked, wantRevoked) {
+			t.Errorf("%s: %d logins, token %q, revoked %v; want %d, %q, %v",
+				step, logins, token, revoked, wantLogins, wantToken, wantRevoked)
+		}
+	}
+	if _, err := c.EnabledUser(ctx, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	check("first request", 1, "t1")
+
+	// A login due for renewal (lease 20m, renewed 4m early) started by a
+	// request that is cancelled still completes; t1 is revoked only
+	// because t2 replaced it.
+	advance(16*time.Minute + time.Second)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	c.EnabledUser(cancelled, "alice")
+	check("cancelled request at renewal", 2, "t2", "t1")
+
+	// A failed renewal keeps t2 and uses it until its lease ends.
+	mu.Lock()
+	failLogin = true
+	mu.Unlock()
+	advance(16*time.Minute + time.Second)
+	if _, err := c.EnabledUser(ctx, "alice"); err != nil {
+		t.Errorf("request after a failed renewal: %v", err)
+	}
+	check("failed renewal", 2, "t2", "t1")
+	advance(4 * time.Minute)
+	if _, err := c.EnabledUser(ctx, "alice"); err == nil {
+		t.Error("request with an expired token and a failed login succeeded")
+	}
+	check("failed login after the lease", 2, "t2", "t1")
+
+	// A hanging login: the request that waits for it, a second one and
+	// Close give up when their contexts end.
+	mu.Lock()
+	failLogin = false
+	hang = make(chan struct{})
+	mu.Unlock()
+	for _, name := range []string{"first request", "second request"} {
+		short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		start := time.Now()
+		_, err := c.EnabledUser(short, "alice")
+		cancel()
+		if err == nil || time.Since(start) > 2*time.Second {
+			t.Errorf("%s during a hanging login: %v after %v", name, err, time.Since(start))
+		}
+	}
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	start := time.Now()
+	err := c.Close(short)
+	cancel()
+	if err == nil || time.Since(start) > 2*time.Second {
+		t.Errorf("Close during a hanging login: %v after %v", err, time.Since(start))
+	}
+	// Once the login finishes, its token replaces t2, and Close revokes it.
+	mu.Lock()
+	close(hang)
+	hang = nil
+	mu.Unlock()
+	check("hanging login finished", 3, "t3", "t1", "t2")
+	if err := c.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check("after Close", 3, "", "t1", "t2", "t3")
 }
