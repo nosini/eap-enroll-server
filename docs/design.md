@@ -348,12 +348,14 @@ JSON lines on standard error (the journal): `code_created`,
 `device_deleted`, `credential_reuse`, `unused_credentials_superseded`,
 `disable_failed`, `revoke_failed`,
 `code_failures_high`, and `<event>_refused` with a
-`reason` (`bad_code`, `code_used`, `code_expired`, `no_code`,
-`user_disabled`, `device_disabled`, `credential_reuse`,
-`credential_superseded`, `unknown_cert`,
-`revoked_cert`, `rate_limited`, `too_many_certificates`, `bad_csr`,
-`bad_attestation`, `attestation_refused`,
-`attestation_status_unavailable`, `openbao_error`, ...). Every refusal
+`reason`: `bad_code`, `code_used`, `code_expired`, `no_code`,
+`no_client_cert`, `unknown_cert`, `expired_cert`, `user_disabled`,
+`device_disabled`, `credential_reuse`, `credential_superseded`,
+`rate_limited`, `too_many_certificates`, `bad_request`, `bad_csr`,
+`body_too_large`, `bad_attestation`, `attestation_refused`,
+`attestation_status_unavailable`, `unknown_serial`, `revoked_serial`,
+`expired_serial`, `openbao_error`, `openbao_wrong_certificate`,
+`store_error` or `internal_error`. Every refusal
 also sends that reason code in an `Enroll-Error` response header, so the
 client can tell refusals apart that share a status (a 403 is a disabled
 device only for `device_disabled` and `credential_reuse`); the header
