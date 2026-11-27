@@ -165,6 +165,32 @@ func TestLoadErrors(t *testing.T) {
 	}
 }
 
+func TestLoadTrailingData(t *testing.T) {
+	for _, suffix := range []string{"}", "]", `} {"extra": 1}`, `] "garbage"`, `{}`, "x"} {
+		dir, v := valid(t)
+		p := write(t, dir, v)
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, append(raw, "\n"+suffix...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p); err == nil {
+			t.Errorf("trailing %q accepted", suffix)
+		}
+	}
+	dir, v := valid(t)
+	p := write(t, dir, v)
+	raw, _ := os.ReadFile(p)
+	if err := os.WriteFile(p, append(raw, " \n\t\n"...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(p); err != nil {
+		t.Errorf("trailing whitespace: %v", err)
+	}
+}
+
 func TestCheckHTTPSURL(t *testing.T) {
 	for _, tc := range []struct {
 		raw   string
