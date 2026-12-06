@@ -20,6 +20,7 @@ import (
 	"encoding/asn1"
 	"encoding/base64"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -582,4 +583,45 @@ func TestMLDSAKeyEncoding(t *testing.T) {
 	wantRefusal(t, "renewal with the current key, canonical", e.send(signedReq{path: "device/simplereenroll",
 		body: csrBody(t, newKey(t, elliptic.P384()), "x"), cert: d.cert, key: d.key,
 		newKey: pq}), 400, "bad_ml_dsa_key")
+}
+
+func TestHeaderParsing(t *testing.T) {
+	sig := base64.StdEncoding.EncodeToString(make([]byte, mldsa.MLDSA87SignatureSize))
+	for _, c := range []struct {
+		values []string
+		want   string
+	}{
+		{nil, "missing"},
+		{[]string{""}, "missing"},
+		{[]string{"", sig}, "more than one"},
+		{[]string{sig, sig}, "more than one"},
+		{[]string{sig[:100] + "\n" + sig[100:]}, "line break"},
+		{[]string{sig[:100] + "\r" + sig[100:]}, "line break"},
+		{[]string{sig}, ""},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		for _, v := range c.values {
+			r.Header.Add(headerMLDSASignature, v)
+		}
+		_, err := headerSignature(r, headerMLDSASignature)
+		if (c.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("%q: %v, want %q", c.values, err, c.want)
+		}
+		r = httptest.NewRequest(http.MethodGet, "/", nil)
+		for _, v := range c.values {
+			r.Header.Add("Key-Attestation", v)
+		}
+		if _, err := certificateChain(r, "Key-Attestation"); c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("chain %q: %v, want %q", c.values, err, c.want)
+		}
+	}
+}
+
+// A proof without the key it proves is a client bug, not a request
+// without a key.
+func TestOrphanKeyProof(t *testing.T) {
+	e := newEnv(t)
+	wantRefusal(t, "proof without key", e.send(signedReq{path: "device/simpleenroll", bearer: e.code("alice", "Phone"),
+		body: csrBody(t, newKey(t, elliptic.P384()), "x"), newKey: genMLDSAKey(t),
+		headers: func(h http.Header) { h.Del("ML-DSA-Key") }}), 400, "bad_ml_dsa_key")
 }

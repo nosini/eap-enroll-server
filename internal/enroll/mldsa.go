@@ -83,12 +83,14 @@ func requestMessage(r *http.Request, body []byte) ([]byte, error) {
 func headerSignature(r *http.Request, name string) ([]byte, error) {
 	values := r.Header.Values(name)
 	switch {
-	case len(values) == 0 || values[0] == "":
-		return nil, fmt.Errorf("missing %s header", name)
 	case len(values) > 1:
 		return nil, fmt.Errorf("more than one %s header", name)
+	case len(values) == 0 || values[0] == "":
+		return nil, fmt.Errorf("missing %s header", name)
 	case len(values[0]) > maxSignatureHeader:
 		return nil, fmt.Errorf("%s header is too long", name)
+	case strings.ContainsAny(values[0], "\r\n"):
+		return nil, fmt.Errorf("%s header contains a line break", name)
 	}
 	sig, err := base64.StdEncoding.Strict().DecodeString(values[0])
 	if err != nil {
@@ -147,6 +149,9 @@ type newMLDSAKey struct {
 // allowed.
 func readNewMLDSAKey(r *http.Request, message []byte) (*newMLDSAKey, error) {
 	if len(r.Header.Values(headerMLDSAKey)) == 0 {
+		if len(r.Header.Values(headerMLDSAKeyProof)) > 0 {
+			return nil, fmt.Errorf("%s without %s", headerMLDSAKeyProof, headerMLDSAKey)
+		}
 		return nil, nil
 	}
 	chain, err := certificateChain(r, headerMLDSAKey)
@@ -177,11 +182,11 @@ func readNewMLDSAKey(r *http.Request, message []byte) (*newMLDSAKey, error) {
 // certificates, leaf first (Key-Attestation, ML-DSA-Key).
 func certificateChain(r *http.Request, name string) ([]*x509.Certificate, error) {
 	values := r.Header.Values(name)
-	if len(values) == 0 || values[0] == "" {
-		return nil, fmt.Errorf("missing %s header", name)
-	}
 	if len(values) > 1 {
 		return nil, fmt.Errorf("more than one %s header", name)
+	}
+	if len(values) == 0 || values[0] == "" {
+		return nil, fmt.Errorf("missing %s header", name)
 	}
 	h := values[0]
 	if len(h) > maxAttestationHeader {
