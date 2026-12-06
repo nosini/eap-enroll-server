@@ -6,7 +6,9 @@ EST ([RFC 7030](https://www.rfc-editor.org/rfc/rfc7030), with the
 HTTPS, with two labels:
 
 - `device`: the device credential, a client certificate for this service
-  only. Its key stays in the phone's keystore.
+  only. Its key stays in the phone's keystore. A second keystore key, an
+  ML-DSA key, belongs to each device credential and signs every request
+  made with it (see [ML-DSA keys](#ml-dsa-keys-and-request-signatures)).
 - `wifi`: the EAP-TLS client certificate. Every request uses a new key.
 
 ## Setup URI
@@ -61,10 +63,15 @@ All paths are under `/.well-known/est/`.
 | `GET wifi/cacerts` | none | | CA chain of the Wi-Fi certificates |
 | `GET device/cacerts` | none | | CA chain of the device credentials |
 | `POST device/simpleenroll` | `Authorization: Bearer <code>` | CSR for the keystore key | device credential + chain |
-| `POST wifi/simpleenroll` | TLS client certificate: device credential | CSR for a new key | Wi-Fi certificate + chain |
-| `POST device/simplereenroll` | TLS client certificate: device credential | CSR, same or new key | new device credential + chain |
-| `POST wifi/confirm` | TLS client certificate: device credential | serial of the working Wi-Fi certificate | `204`, older Wi-Fi certificates revoked |
-| `GET wifi/profile` | TLS client certificate: device credential | | Wi-Fi network settings (JSON) |
+| `POST wifi/simpleenroll` | device credential | CSR for a new key | Wi-Fi certificate + chain |
+| `POST device/simplereenroll` | device credential | CSR, same or new key | new device credential + chain |
+| `POST wifi/confirm` | device credential | serial of the working Wi-Fi certificate | `204`, older Wi-Fi certificates revoked |
+| `GET wifi/profile` | device credential | | Wi-Fi network settings (JSON) |
+
+"Device credential" means the TLS client certificate and, for a
+credential that has an ML-DSA key, an `ML-DSA-Signature` header made
+with that key. `device/simpleenroll` and `device/simplereenroll` also
+carry the new credential's ML-DSA key (`ML-DSA-Key`, `ML-DSA-Key-Proof`).
 
 `wifi/simpleenroll` is used for the first Wi-Fi certificate and for every
 renewal. This deviates from EST on purpose: the phone can't use the old
@@ -77,8 +84,11 @@ credential instead.
   CSR. Line breaks are allowed; `Content-Transfer-Encoding` is ignored.
   At most 16 KiB.
 - The CSR must be signed by its key (proof of possession).
-- Keys: EC P-384 for `wifi`; EC P-256 or P-384 for `device` (StrongBox
-  usually only has P-256).
+- Keys: EC P-384 for `wifi`. For `device`: EC P-384, or EC P-256 only
+  when it comes with an ML-DSA key and, if the service requires key
+  attestation, is attested in StrongBox (StrongBox usually only has
+  P-256; a TEE key should be P-384). A service that doesn't require
+  ML-DSA keys still accepts P-256 without one.
 - The service ignores the CSR's subject and extensions. It sets the
   subject to `CN=<username>` itself; device credentials also get the URI
   SAN `urn:uuid:<device ID>`.
@@ -94,7 +104,8 @@ credential instead.
 - Errors have a short `text/plain` body meant for logs, not for parsing,
   and an `Enroll-Error` response header naming the reason: the same
   fixed code the service logs (`bad_code`, `user_disabled`,
-  `credential_reuse`, `attestation_refused`, `rate_limited`, ...; shown
+  `credential_reuse`, `attestation_refused`, `bad_signature`,
+  `rate_limited`, ...; shown
   in parentheses where it matters below). It tells refusals apart that
   share a status: only `device_disabled` and `credential_reuse` mean a
   disabled device; `user_disabled` clears up when the account is
@@ -103,10 +114,12 @@ credential instead.
 
 | Status | Meaning | Client action |
 | --- | --- | --- |
-| 400 | Malformed body, bad CSR, wrong key type, or missing/malformed key attestation when required (`bad_attestation`) | Fix the request; don't retry as is |
+| 400 | Malformed body, bad CSR, wrong key type, missing/malformed key attestation when required (`bad_attestation`), or a missing, malformed or unproven new ML-DSA key (`bad_ml_dsa_key`) | Fix the request; don't retry as is |
 | 401 | Missing, wrong, used or expired code; missing or unknown device credential (an expired one fails the TLS handshake, see [TLS](#tls)) | Setup needs a new code |
+| 401 (`bad_signature`) | `ML-DSA-Signature` missing, malformed, or not valid for this request and connection with the credential's ML-DSA key | A bug or a lost ML-DSA key: don't retry as is; if it persists, setup needs a new code |
 | 401 (`credential_superseded`) | The request came over a connection opened with a device credential that has since been replaced, or the credential was replaced while the request was handled | Close the connection and retry with the current credential |
 | 403 | Device or user disabled, a superseded device credential was reused, or key attestation was refused (`attestation_refused`) | Stop; tell the user |
+| 403 (`ml_dsa_key_required`) | The service requires an ML-DSA key and the request has none: an enrollment or renewal without `ML-DSA-Key`, a renewal without one for a credential that has one, or a credential without one | Stop; tell the user the phone or app can't make the required ML-DSA key |
 | 413 | Body too large | Don't retry |
 | 429 | Rate limited or too many certificates for this device; `Retry-After` in seconds | Wait at least that long |
 | 502 | The certificate authority failed, or the key attestation status list is unavailable (`attestation_status_unavailable`) | Retry later |
@@ -114,7 +127,8 @@ credential instead.
 
 `device/simpleenroll` checks, in this order, that the code is usable
 (401 if it is missing, wrong, used or expired), the request body (400,
-413) and, if required, the key attestation (400, 403, 502). None of
+413), the new ML-DSA key and its proof (400, 403) and, if required, the
+key attestations (400, 403, 502). None of
 these use up the code, so the phone can fix the request and send it
 again with the same code. Only then is the code used up: any answer
 after that, success or not (403 `user_disabled`, 429, 502, 500), means
@@ -123,6 +137,8 @@ that far; if retrying with it gets 401 `code_used`, it did.
 
 Every endpoint that needs the device credential also checks that the
 device's user is still enabled; a disabled user gets 403 on all of them.
+These endpoints check the `ML-DSA-Signature` after the credential and
+before anything else (401 `bad_signature`).
 
 ### Key attestation
 
@@ -165,6 +181,14 @@ breaks, of the concatenated DER certificates of that chain (each
 header is needed only when the service requires attestation; otherwise
 it is ignored.
 
+The ML-DSA key is attested the same way, with the same challenge, and
+its chain is sent in `ML-DSA-Key` (see
+[ML-DSA keys](#ml-dsa-keys-and-request-signatures)). It must be
+generated in the TEE (StrongBox has no ML-DSA); a service that requires
+StrongBox requires it only for the CSR's key. Both attestations must
+come from the same phone and app: the same verified-boot key, boot state
+and lock state, and the same attestation application ID.
+
 The challenge is different per endpoint:
 
 - `device/simpleenroll`: SHA-256 of the one-time code exactly as sent in
@@ -173,8 +197,8 @@ The challenge is different per endpoint:
   credential presented in TLS (the leaf certificate, not the code).
 
 Android fixes the challenge when the key is generated. A renewal with
-attestation therefore needs a **new key**, generated with the hash of the
-credential that is currently in use. The existing key cannot be
+attestation therefore needs **new keys**, both generated with the hash of
+the credential that is currently in use. The existing key cannot be
 re-attested; using it, or using the old challenge, gets
 `403 attestation_refused`. Generate the new key before sending the
 renewal, keep using the old credential until the new one is stored, and
@@ -186,6 +210,107 @@ attestation with `502 attestation_status_unavailable` while it has no
 successfully fetched list, or when the last successful fetch is more
 than seven days old. Retrying later is safe; a refused attestation does
 not use up the one-time code.
+
+### ML-DSA keys and request signatures
+
+The device credential's key is EC, because Android's TLS stack can't
+use ML-DSA for client certificates and StrongBox has no ML-DSA. So each
+device credential has a second, post-quantum key: an ML-DSA-87 key the
+app generates in the Android Keystore (TEE) with purpose SIGN and
+`Digest.NONE` (`KeyProperties.KEY_ALGORITHM_ML_DSA_87`, Android 17 QPR1
+and later). That key signs every request made with the credential, and
+the signature is bound to the TLS connection. Forging the EC key alone
+is then not enough to use a device credential.
+
+Each device credential has its own ML-DSA key. A renewal sends a new
+ML-DSA key with its CSR, and the renewed credential is used with that
+new key only. The app keeps each credential and its ML-DSA key together
+and deletes both together.
+
+#### Registering the key
+
+`device/simpleenroll` and `device/simplereenroll` carry two headers for
+the new credential's ML-DSA key:
+
+- `ML-DSA-Key`: standard base64, without line breaks, of the
+  concatenated DER certificates of the key's Keystore chain
+  (`keyStore.getCertificateChain(alias)`, leaf first), in the same
+  format as `Key-Attestation`. The leaf's public key is the ML-DSA-87
+  key; other parameter sets are refused. When the service requires key
+  attestation, the chain is verified as an attestation chain (see
+  [Key attestation](#key-attestation)); otherwise only the leaf's key
+  is used, and a chain of just the leaf is enough. At most 16 KiB.
+- `ML-DSA-Key-Proof`: a [request signature](#signing-a-request) made
+  with the new key, proving the phone holds it.
+
+A renewal's new ML-DSA key must differ from the current credential's.
+
+A missing or malformed header, a key that isn't ML-DSA-87, or a proof
+that doesn't verify gets `400 bad_ml_dsa_key`, unless the request has no
+`ML-DSA-Key` at all and the service requires one, which gets
+`403 ml_dsa_key_required`. Neither uses up the one-time code.
+
+#### Signing a request
+
+Every request authenticated with a device credential that has an ML-DSA
+key carries `ML-DSA-Signature`: standard base64, without line breaks, of
+the ML-DSA-87 signature (4627 bytes) made with that credential's key.
+`ML-DSA-Key-Proof` is made the same way with the new key. On a renewal
+both are present and sign the same message.
+
+The signature is pure ML-DSA (FIPS 204, not HashML-DSA) with an empty
+context string, over the concatenation of:
+
+1. the 31 ASCII bytes `eap-enroll request signature v1` followed by
+   one zero byte;
+2. 32 bytes exported from this TLS connection
+   ([RFC 8446, section 7.5](https://www.rfc-editor.org/rfc/rfc8446#section-7.5))
+   with the label `EXPORTER-eap-enroll-request-signature` and an empty
+   context;
+3. SHA-256 of the DER encoding of the client certificate presented in
+   this connection's handshake (the leaf only), or 32 zero bytes when
+   none was presented (`device/simpleenroll`);
+4. SHA-256 of the request body exactly as sent (for a CSR, the base64
+   text, including any line breaks); for a request without a body,
+   SHA-256 of the empty string;
+5. the method, one space and the path, in ASCII, for example
+   `POST /.well-known/est/wifi/simpleenroll`. The path is the endpoint's
+   path as listed above, without a query string.
+
+The exported value ties the signature to one TLS connection: it can't be
+replayed on another connection, and a party that intercepts the
+connection with a forged server certificate gets a different value than
+the service. Several requests on the same connection each sign their own
+method, path and body.
+
+The service checks the signature after the TLS client certificate and
+before anything else. A missing, malformed or wrong signature gets
+`401 bad_signature`. The service does not disable the device for it,
+but it logs it as a warning: a valid client certificate with a wrong
+signature means a bug in the app or a forged EC key.
+
+On Android, `android.net.ssl.SSLSockets.exportKeyingMaterial(socket,
+label, new byte[0], 32)` returns the exported value once the handshake
+has finished. The header has to be computed after the handshake and
+before the request is written, which `HttpsURLConnection` doesn't allow
+(it takes its headers before it connects); the app needs an HTTP client
+that hands it the connected `SSLSocket` first.
+
+#### Devices without an ML-DSA key
+
+A device credential issued without an ML-DSA key (by an older app, or
+on a phone that can't make one) sends no `ML-DSA-Signature`; any it
+sends is ignored. A service that requires ML-DSA keys refuses such
+credentials outright with `403 ml_dsa_key_required`; the phone then
+needs a new code (and an app and Android version that can make the
+key). A service that doesn't require them yet accepts them, and a
+renewal may add an ML-DSA key: a phone that has such a credential and
+can make an ML-DSA key should renew right away, before the service
+starts requiring keys.
+
+Once a device credential has an ML-DSA key, every request with it needs
+`ML-DSA-Signature`, and every renewal needs a new ML-DSA key, whatever
+the service's configuration.
 
 ### `wifi/confirm`
 
@@ -241,6 +366,12 @@ until the phone first authenticates with the new one; then the service
 retires the older credentials of that device. So the phone must switch to
 the new credential right after renewing and keep the old one until it
 has.
+
+Each renewal comes with new keys (the device key may be reused without
+key attestation, the ML-DSA key never is). The renewed credential works
+only together with the ML-DSA key sent with its renewal, so the phone
+keeps the new keys of the renewal whose answer it stored and deletes
+the others.
 
 If a renewal fails or its answer is lost, the phone keeps the old
 credential and simply renews again with it. Each renewal with the same
