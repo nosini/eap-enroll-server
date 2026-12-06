@@ -54,6 +54,22 @@ func TestLoad(t *testing.T) {
 	}
 }
 
+func TestRequireMLDSAKey(t *testing.T) {
+	dir, v := valid(t)
+	c, err := Load(write(t, dir, v))
+	if err != nil || c.RequireMLDSAKey {
+		t.Fatalf("default: %v %v", c.RequireMLDSAKey, err)
+	}
+	v["require_ml_dsa_key"] = true
+	if c, err = Load(write(t, dir, v)); err != nil || !c.RequireMLDSAKey {
+		t.Errorf("true: %v %v", c.RequireMLDSAKey, err)
+	}
+	v["require_ml_dsa_key"] = "yes"
+	if _, err := Load(write(t, dir, v)); err == nil {
+		t.Error("a string was accepted")
+	}
+}
+
 func TestKeyAttestation(t *testing.T) {
 	dir, v := valid(t)
 	roots := filepath.Join(dir, "att-roots.pem")

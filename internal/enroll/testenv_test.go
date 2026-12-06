@@ -419,6 +419,7 @@ func newEnvWith(t *testing.T, change func(cfg map[string]any, dir string)) *env 
 	e.srv = httptest.NewUnstartedServer(handler)
 	e.srv.TLS = tlsConfig
 	e.srv.Config.ConnContext = e.svc.ConnContext
+	e.srv.Config.MaxHeaderBytes = maxHeaderBytes
 	e.srv.StartTLS()
 	t.Cleanup(e.srv.Close)
 	return e

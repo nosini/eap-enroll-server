@@ -466,6 +466,62 @@ func createVersion1(t *testing.T, path string) {
 	db.Close()
 }
 
+// The upgrade from the previous release: version 2 gains the ML-DSA key
+// column, existing credentials keep their state and have no key.
+func TestMigrateFromVersion2(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "enroll.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE codes (hash BLOB PRIMARY KEY, username TEXT NOT NULL, label TEXT NOT NULL,
+			created INTEGER NOT NULL, expires INTEGER NOT NULL, used INTEGER) STRICT`,
+		`CREATE TABLE devices (id TEXT PRIMARY KEY, username TEXT NOT NULL, label TEXT NOT NULL,
+			created INTEGER NOT NULL, disabled INTEGER) STRICT`,
+		`CREATE TABLE certificates (serial TEXT NOT NULL,
+			kind TEXT NOT NULL CHECK (kind IN ('device', 'wifi')),
+			device_id TEXT NOT NULL REFERENCES devices(id), issued INTEGER NOT NULL,
+			not_after INTEGER NOT NULL, revoked INTEGER, used INTEGER, superseded INTEGER,
+			PRIMARY KEY (kind, serial)) STRICT`,
+		`CREATE INDEX certificates_device ON certificates(device_id)`,
+		`INSERT INTO devices VALUES ('d', 'alice', 'Phone', 1, NULL)`,
+		`INSERT INTO certificates VALUES ('old', 'device', 'd', 1, 9999999999, 5, 3, 4)`,
+		`INSERT INTO certificates VALUES ('new', 'device', 'd', 2, 9999999999, NULL, 4, NULL)`,
+		`PRAGMA user_version = 2`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	c, err := s.Certificate(ctx, KindDevice, "new")
+	if err != nil || c.Used == nil || c.Used.Unix() != 4 || c.Superseded != nil || c.MLDSAKey != nil {
+		t.Errorf("current credential after migration: %+v %v", c, err)
+	}
+	if c, err := s.Certificate(ctx, KindDevice, "old"); err != nil || c.Superseded == nil || c.Superseded.Unix() != 4 {
+		t.Errorf("superseded credential after migration: %+v %v", c, err)
+	}
+	now := time.Now()
+	if _, err := s.AddCertificate(ctx, Certificate{Serial: "next", Kind: KindDevice, DeviceID: "d",
+		Issued: now, NotAfter: now.Add(time.Hour), MLDSAKey: []byte{1}}, "new"); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := s.Certificate(ctx, KindDevice, "next"); err != nil || len(c.MLDSAKey) != 1 {
+		t.Errorf("credential with key after migration: %+v %v", c, err)
+	}
+	var version int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != schemaVersion {
+		t.Errorf("version %d %v", version, err)
+	}
+}
+
 func TestMigrateFromVersion1(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "enroll.db")
 	createVersion1(t, path)

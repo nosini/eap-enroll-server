@@ -631,3 +631,65 @@ func TestOrphanKeyProof(t *testing.T) {
 		body: csrBody(t, newKey(t, elliptic.P384()), "x"), newKey: genMLDSAKey(t),
 		headers: func(h http.Header) { h.Del("ML-DSA-Key") }}), 400, "bad_ml_dsa_key")
 }
+
+// attestedKeys is the Key-Attestation and ML-DSA-Key headers for a new EC
+// key at level (1 TEE, 2 StrongBox) and a new TEE ML-DSA key, both with
+// challenge.
+func attestedKeys(t *testing.T, root, inter *ca, ec *ecdsa.PrivateKey, level int, pq *mldsa.PrivateKey, challenge []byte) (string, string) {
+	t.Helper()
+	return attestationHeaderFor(t, root, inter, ec, attKeyDescriptionWith(challenge, testAppPackage, level, testBootKey, 1)),
+		attestationHeaderFor(t, root, inter, pq, attKeyDescription(challenge))
+}
+
+func TestMLDSAAttestedReenroll(t *testing.T) {
+	e, root, inter := newAttestationEnv(t, false)
+	e.svc.cfg.RequireMLDSAKey = true
+	code := e.code("alice", "Phone")
+	challenge := sha256.Sum256([]byte(code))
+	ec, pq := newKey(t, elliptic.P384()), genMLDSAKey(t)
+	att, pqChain := attestedKeys(t, root, inter, ec, 1, pq, challenge[:])
+	r := e.send(signedReq{path: "device/simpleenroll", bearer: code, body: csrBody(t, ec, "x"),
+		attestation: att, newKey: pq, newKeyChain: pqChain})
+	if r.status != 200 {
+		t.Fatalf("enroll: %d %s", r.status, r.body)
+	}
+	d := device{tlsCert(r.certs, ec), pq}
+
+	// The ML-DSA key of a renewal must name the presented credential too.
+	renewal := sha256.Sum256(r.certs[0].Raw)
+	ec2, pq2 := newKey(t, elliptic.P384()), genMLDSAKey(t)
+	att2, _ := attestedKeys(t, root, inter, ec2, 1, pq2, renewal[:])
+	_, oldChain := attestedKeys(t, root, inter, ec2, 1, pq2, challenge[:])
+	wantRefusal(t, "ML-DSA key attested for the code", e.send(signedReq{path: "device/simplereenroll",
+		body: csrBody(t, ec2, "x"), cert: d.cert, key: d.key, attestation: att2, newKey: pq2, newKeyChain: oldChain}),
+		403, "attestation_refused")
+	_, pqChain2 := attestedKeys(t, root, inter, ec2, 1, pq2, renewal[:])
+	r = e.send(signedReq{path: "device/simplereenroll", body: csrBody(t, ec2, "x"), cert: d.cert, key: d.key,
+		attestation: att2, newKey: pq2, newKeyChain: pqChain2})
+	if r.status != 200 {
+		t.Fatalf("attested renewal: %d %s", r.status, r.body)
+	}
+	if !strings.Contains(e.logs.String(), `"msg":"reenroll_device"`) ||
+		!strings.Contains(e.logs.String(), `"ml_dsa_attestation_security_level":"TrustedEnvironment"`) {
+		t.Error("renewal's keys not logged")
+	}
+}
+
+// require_strongbox applies to the EC key only; StrongBox has no ML-DSA.
+func TestMLDSARequireStrongBox(t *testing.T) {
+	e, root, inter := newAttestationEnv(t, false)
+	e.svc.cfg.RequireMLDSAKey = true
+	e.svc.attestation.RequireStrongBox = true
+	enroll := func(curve elliptic.Curve, level int) result {
+		code := e.code("alice", "Phone")
+		challenge := sha256.Sum256([]byte(code))
+		ec, pq := newKey(t, curve), genMLDSAKey(t)
+		att, pqChain := attestedKeys(t, root, inter, ec, level, pq, challenge[:])
+		return e.send(signedReq{path: "device/simpleenroll", bearer: code, body: csrBody(t, ec, "x"),
+			attestation: att, newKey: pq, newKeyChain: pqChain})
+	}
+	if r := enroll(elliptic.P256(), 2); r.status != 200 {
+		t.Errorf("StrongBox P-256 + TEE ML-DSA: %d %s", r.status, r.body)
+	}
+	wantRefusal(t, "TEE P-384 + TEE ML-DSA", enroll(elliptic.P384(), 1), 403, "attestation_refused")
+}
