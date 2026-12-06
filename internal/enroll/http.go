@@ -10,6 +10,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -80,13 +81,13 @@ func (s *Service) Handler() (http.Handler, error) {
 	mux.HandleFunc("POST "+estPrefix+"device/simpleenroll", s.handleDeviceEnroll)
 	mux.HandleFunc("POST "+estPrefix+"wifi/simpleenroll", s.handleEnroll("enroll_wifi", s.wifiProfile()))
 	mux.HandleFunc("POST "+estPrefix+"device/simplereenroll", s.handleEnroll("reenroll_device", s.deviceProfile()))
-	mux.HandleFunc("POST "+estPrefix+"wifi/confirm", s.authenticated("confirm_wifi", s.handleConfirm))
+	mux.HandleFunc("POST "+estPrefix+"wifi/confirm", s.authenticated("confirm_wifi", maxConfirmBody, s.handleConfirm))
 	if s.cfg.WifiProfile != nil {
 		profile, err := profileBody(s.cfg.WifiProfile)
 		if err != nil {
 			return nil, err
 		}
-		mux.HandleFunc("GET "+estPrefix+"wifi/profile", s.authenticated("wifi_profile",
+		mux.HandleFunc("GET "+estPrefix+"wifi/profile", s.authenticated("wifi_profile", 0,
 			func(w http.ResponseWriter, r *http.Request, _ authRequest) {
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("Cache-Control", "no-store")
@@ -145,9 +146,9 @@ func (s *Service) rateLimited(w http.ResponseWriter, r *http.Request, event stri
 	s.refuse(w, r, event, fail(429, "rate_limited", "too many requests", nil))
 }
 
-// readBody reads the request body, at most maxBody bytes.
-func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+// readBody reads the request body, at most limit bytes.
+func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
 		return nil, fail(413, "body_too_large", "request too large", nil)
@@ -376,7 +377,7 @@ func (s *Service) handleDeviceEnroll(w http.ResponseWriter, r *http.Request) {
 	}
 	// Nothing up to EnrollDevice uses up the code: a bad CSR, ML-DSA key
 	// or attestation can be fixed and sent again with it.
-	body, err := readBody(w, r)
+	body, err := readBody(w, r, maxBody)
 	if err != nil {
 		s.refuse(w, r, event, err)
 		return
@@ -432,25 +433,20 @@ type authRequest struct {
 // authenticated wraps a handler that needs the device credential:
 // authentication including the ML-DSA request signature, a per-device
 // rate limit, the user check, and revoking superseded device credentials
-// in OpenBao. The body is read first, since the signature covers it.
-func (s *Service) authenticated(event string, next func(http.ResponseWriter, *http.Request, authRequest)) http.HandlerFunc {
+// in OpenBao. The body, at most limit bytes, is read once the client
+// certificate names a known credential of an enabled device, since the
+// signature covers it; a client without one never gets that far.
+func (s *Service) authenticated(event string, limit int64, next func(http.ResponseWriter, *http.Request, authRequest)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		body, err := readBody(w, r)
-		if err != nil {
-			s.refuse(w, r, event, err)
-			return
-		}
-		message, err := signedRequest(r, body)
-		if err != nil {
-			s.refuse(w, r, event, err)
-			return
-		}
 		var chains [][]*x509.Certificate
 		if r.TLS != nil {
 			chains = r.TLS.VerifiedChains
 		}
+		var body, message []byte
 		dev, cred, err := s.Authenticate(r.Context(), chains, func(cred store.Certificate) error {
-			return s.checkRequestSignature(r, cred, message)
+			var err error
+			body, message, err = s.readSignedRequest(w, r, cred, limit)
+			return err
 		})
 		if err != nil {
 			if ok, wait := s.authFailureAllowed(r, dev, err); !ok {
@@ -477,27 +473,44 @@ func (s *Service) authenticated(event string, next func(http.ResponseWriter, *ht
 	}
 }
 
-// checkRequestSignature checks the ML-DSA-Signature of a request made with
-// the credential cred: required if the credential has an ML-DSA key, and
-// a credential without one is refused when the service requires keys.
-func (s *Service) checkRequestSignature(r *http.Request, cred store.Certificate, message []byte) error {
+// readSignedRequest reads the body of a request made with the credential
+// cred and checks its ML-DSA-Signature: required if the credential has an
+// ML-DSA key, and a credential without one is refused when the service
+// requires keys. A missing or malformed signature is refused before the
+// body is read. It returns the body and the message the request's
+// signatures cover (nil without TLS).
+func (s *Service) readSignedRequest(w http.ResponseWriter, r *http.Request, cred store.Certificate, limit int64) (body, message []byte, err error) {
+	var pub *mldsa.PublicKey
+	var sig []byte
 	if len(cred.MLDSAKey) == 0 {
 		if s.cfg.RequireMLDSAKey {
-			return fail(403, "ml_dsa_key_required", "an ML-DSA key is required", nil)
+			return nil, nil, fail(403, "ml_dsa_key_required", "an ML-DSA key is required", nil)
 		}
-		return nil
+	} else {
+		if pub, err = parseMLDSAKey(cred.MLDSAKey); err != nil {
+			return nil, nil, fail(500, "store_error", "internal error", fmt.Errorf("stored ML-DSA key: %w", err))
+		}
+		if sig, err = headerSignature(r, headerMLDSASignature); err != nil {
+			return nil, nil, fail(401, "bad_signature", "invalid request signature", err)
+		}
 	}
-	pub, err := parseMLDSAKey(cred.MLDSAKey)
-	if err != nil {
-		return fail(500, "store_error", "internal error", fmt.Errorf("stored ML-DSA key: %w", err))
+	if body, err = readBody(w, r, limit); err != nil {
+		return nil, nil, err
+	}
+	if message, err = signedRequest(r, body); err != nil {
+		return nil, nil, err
+	}
+	if pub == nil {
+		return body, message, nil
 	}
 	if message == nil {
-		return fail(401, "bad_signature", "invalid request signature", errors.New("not a TLS connection"))
+		return nil, nil, fail(401, "bad_signature", "invalid request signature", errors.New("not a TLS connection"))
 	}
-	if err := verifySignature(r, headerMLDSASignature, pub, message); err != nil {
-		return fail(401, "bad_signature", "invalid request signature", err)
+	if err := mldsa.Verify(pub, message, sig, nil); err != nil {
+		return nil, nil, fail(401, "bad_signature", "invalid request signature",
+			fmt.Errorf("%s does not verify: %w", headerMLDSASignature, err))
 	}
-	return nil
+	return body, message, nil
 }
 
 // authFailureAllowed charges a failed authentication to a rate limit and
@@ -544,7 +557,7 @@ func (s *Service) checkUser(w http.ResponseWriter, r *http.Request, event string
 }
 
 func (s *Service) handleEnroll(event string, p profile) http.HandlerFunc {
-	return s.authenticated(event, func(w http.ResponseWriter, r *http.Request, a authRequest) {
+	return s.authenticated(event, maxBody, func(w http.ResponseWriter, r *http.Request, a authRequest) {
 		dev := a.dev
 		csr, err := readCSR(a.body, p)
 		if err != nil {
@@ -595,10 +608,6 @@ func (s *Service) handleEnroll(event string, p profile) http.HandlerFunc {
 func (s *Service) handleConfirm(w http.ResponseWriter, r *http.Request, a authRequest) {
 	const event = "confirm_wifi"
 	dev := a.dev
-	if len(a.body) > maxConfirmBody {
-		s.refuse(w, r, event, fail(413, "body_too_large", "request too large", nil), "device", dev.ID)
-		return
-	}
 	serial := strings.TrimSpace(string(a.body))
 	if err := s.ConfirmWifi(r.Context(), dev, serial); err != nil {
 		s.refuse(w, r, event, err, "device", dev.ID, "username", dev.Username)

@@ -525,7 +525,7 @@ func (e *env) result(resp *http.Response) result {
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	r := result{status: resp.StatusCode, body: string(raw), header: resp.Header}
-	if resp.StatusCode == 200 {
+	if resp.StatusCode == 200 && strings.HasPrefix(resp.Header.Get("Content-Type"), "application/pkcs7-mime") {
 		der, err := base64.StdEncoding.DecodeString(strings.Map(func(c rune) rune {
 			if c == '\r' || c == '\n' {
 				return -1

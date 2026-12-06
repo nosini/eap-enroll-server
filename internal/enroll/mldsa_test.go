@@ -7,6 +7,7 @@ package enroll
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/sha256"
@@ -18,6 +19,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nosini/eap-enroll-server/internal/openbao"
+	"github.com/nosini/eap-enroll-server/internal/store"
 )
 
 // clientMessage builds the signed message from the protocol description,
@@ -415,5 +419,63 @@ func TestHeaderLimit(t *testing.T) {
 	}
 	if n := base64.StdEncoding.EncodedLen(mldsa.MLDSA87SignatureSize); n > maxSignatureHeader {
 		t.Errorf("signature header %d > %d", n, maxSignatureHeader)
+	}
+}
+
+// The body is read only once the client certificate names a known
+// credential of an enabled device, with each endpoint's own limit, and
+// before the credential is marked used.
+func TestBodyReadAfterCredential(t *testing.T) {
+	e := newMLDSAEnv(t)
+	big := bytes.Repeat([]byte("A"), maxBody+1)
+	wantRefusal(t, "large body without client certificate",
+		e.send(signedReq{path: "wifi/simpleenroll", body: big}), 401, "no_client_cert")
+
+	d := e.enrollMLDSA("alice")
+	newEC := newKey(t, elliptic.P384())
+	pq := genMLDSAKey(t)
+	r := e.send(signedReq{path: "device/simplereenroll", body: csrBody(t, newEC, "x"), cert: d.cert, key: d.key, newKey: pq})
+	if r.status != 200 {
+		t.Fatalf("renewal: %d %s", r.status, r.body)
+	}
+	renewed := device{tlsCert(r.certs, newEC), pq}
+	wantRefusal(t, "confirm body over its limit", e.send(signedReq{path: "wifi/confirm",
+		body: bytes.Repeat([]byte("a"), maxConfirmBody+1), cert: renewed.cert, key: renewed.key}), 413, "body_too_large")
+	serial := openbao.SerialText(renewed.cert.Leaf.SerialNumber)
+	if c, err := e.store.Certificate(context.Background(), store.KindDevice, serial); err != nil || c.Used != nil {
+		t.Errorf("refused request marked the credential used: %+v %v", c, err)
+	}
+	wantRefusal(t, "missing signature with a large body", e.send(signedReq{path: "wifi/simpleenroll", body: big,
+		cert: renewed.cert}), 401, "bad_signature")
+}
+
+// wifi/profile (no body) and wifi/confirm are signed like the rest.
+func TestMLDSAProfileAndConfirm(t *testing.T) {
+	e := newEnvWith(t, func(cfg map[string]any, dir string) {
+		cfg["require_ml_dsa_key"] = true
+		cfg["wifi_profile"] = map[string]any{
+			"ssid": "Home Net", "server_domain": "radius.example.org",
+			"server_ca_file": writeFile(t, dir, "radius-ca.pem", pemCert(newRoot(t, "RADIUS CA").cert)),
+		}
+	})
+	d := e.enrollMLDSA("alice")
+	if r := e.send(signedReq{method: http.MethodGet, path: "wifi/profile", cert: d.cert, key: d.key}); r.status != 200 ||
+		!strings.Contains(r.body, "Home Net") {
+		t.Errorf("signed profile: %d %s", r.status, r.body)
+	}
+	wantRefusal(t, "unsigned profile", e.send(signedReq{method: http.MethodGet, path: "wifi/profile", cert: d.cert}),
+		401, "bad_signature")
+	wantRefusal(t, "profile with a body", e.send(signedReq{method: http.MethodGet, path: "wifi/profile",
+		body: []byte("x"), cert: d.cert, key: d.key}), 413, "body_too_large")
+
+	r := e.send(signedReq{path: "wifi/simpleenroll", body: csrBody(t, newKey(t, elliptic.P384()), "x"), cert: d.cert, key: d.key})
+	if r.status != 200 {
+		t.Fatalf("wifi enroll: %d %s", r.status, r.body)
+	}
+	serial := []byte(r.certs[0].SerialNumber.Text(16))
+	wantRefusal(t, "unsigned confirm", e.send(signedReq{path: "wifi/confirm", body: serial, cert: d.cert}),
+		401, "bad_signature")
+	if r := e.send(signedReq{path: "wifi/confirm", body: serial, cert: d.cert, key: d.key}); r.status != 204 {
+		t.Errorf("signed confirm: %d %s", r.status, r.body)
 	}
 }
