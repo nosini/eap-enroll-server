@@ -1,0 +1,419 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package enroll
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/elliptic"
+	"crypto/mldsa"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+)
+
+// clientMessage builds the signed message from the protocol description,
+// independently of the service's signedMessage.
+func clientMessage(exporter, clientCert, body []byte, method, path string) []byte {
+	m := append([]byte("eap-enroll request signature v1"), 0)
+	m = append(m, exporter...)
+	if clientCert == nil {
+		m = append(m, make([]byte, 32)...)
+	} else {
+		h := sha256.Sum256(clientCert)
+		m = append(m, h[:]...)
+	}
+	h := sha256.Sum256(body)
+	m = append(m, h[:]...)
+	return append(m, []byte(method+" "+path)...)
+}
+
+func genMLDSAKey(t testing.TB) *mldsa.PrivateKey {
+	t.Helper()
+	k, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func mldsaSign(t testing.TB, k *mldsa.PrivateKey, message []byte) string {
+	t.Helper()
+	sig, err := k.Sign(nil, message, &mldsa.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(sig)
+}
+
+// keyChain is an ML-DSA-Key header without attestation: just a leaf
+// certificate for the key.
+func keyChain(t testing.TB, k *mldsa.PrivateKey) string {
+	t.Helper()
+	issuer := newRoot(t, "Keystore")
+	leaf := issue(t, issuer, &x509.Certificate{Subject: pkix.Name{CommonName: "Android Keystore Key"}}, k.Public())
+	return base64.StdEncoding.EncodeToString(leaf.Raw)
+}
+
+// signedReq is a request sent over its own TLS connection, so that it can
+// be signed with the connection's exporter value as the app does.
+type signedReq struct {
+	method, path, bearer string
+	body                 []byte
+	cert                 *tls.Certificate // device credential, or nil
+	key                  *mldsa.PrivateKey
+	newKey               *mldsa.PrivateKey
+	newKeyChain          string // ML-DSA-Key; keyChain(newKey) if empty
+	attestation          string // Key-Attestation
+	// sign, if set, replaces the message the signatures cover.
+	sign func(message []byte) []byte
+	// headers, if set, changes the headers just before sending.
+	headers func(h http.Header)
+}
+
+func (e *env) send(q signedReq) result {
+	e.t.Helper()
+	e.advance(time.Duration(float64(time.Second) / postRate))
+	if q.method == "" {
+		q.method = http.MethodPost
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(e.setupCA.cert)
+	cfg := &tls.Config{RootCAs: pool, ServerName: "enroll.test", MinVersion: tls.VersionTLS13}
+	var certDER []byte
+	if q.cert != nil {
+		cfg.Certificates = []tls.Certificate{*q.cert}
+		certDER = q.cert.Certificate[0]
+	}
+	conn, err := tls.Dial("tcp", e.srv.Listener.Addr().String(), cfg)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer conn.Close()
+	state := conn.ConnectionState()
+	exporter, err := state.ExportKeyingMaterial("EXPORTER-eap-enroll-request-signature", []byte{}, 32)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	message := clientMessage(exporter, certDER, q.body, q.method, estPrefix+q.path)
+	if q.sign != nil {
+		message = q.sign(message)
+	}
+	req, err := http.NewRequest(q.method, "https://enroll.test"+estPrefix+q.path, bytes.NewReader(q.body))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	req.Close = true
+	if q.body != nil {
+		req.Header.Set("Content-Type", "application/pkcs10")
+	}
+	if q.bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+q.bearer)
+	}
+	if q.attestation != "" {
+		req.Header.Set("Key-Attestation", q.attestation)
+	}
+	if q.key != nil {
+		req.Header.Set("ML-DSA-Signature", mldsaSign(e.t, q.key, message))
+	}
+	if q.newKey != nil {
+		chain := q.newKeyChain
+		if chain == "" {
+			chain = keyChain(e.t, q.newKey)
+		}
+		req.Header.Set("ML-DSA-Key", chain)
+		req.Header.Set("ML-DSA-Key-Proof", mldsaSign(e.t, q.newKey, message))
+	}
+	if q.headers != nil {
+		q.headers(req.Header)
+	}
+	if err := req.Write(conn); err != nil {
+		return result{err: err}
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		return result{err: err}
+	}
+	return e.result(resp)
+}
+
+func newMLDSAEnv(t *testing.T) *env {
+	t.Helper()
+	return newEnvWith(t, func(cfg map[string]any, dir string) {
+		cfg["require_ml_dsa_key"] = true
+	})
+}
+
+// device is an enrolled device credential with its ML-DSA key.
+type device struct {
+	cert *tls.Certificate
+	key  *mldsa.PrivateKey
+}
+
+func (e *env) enrollMLDSA(user string) device {
+	e.t.Helper()
+	key := newKey(e.t, elliptic.P384())
+	pq := genMLDSAKey(e.t)
+	r := e.send(signedReq{path: "device/simpleenroll", bearer: e.code(user, "Phone"),
+		body: csrBody(e.t, key, "x"), newKey: pq})
+	if r.status != 200 {
+		e.t.Fatalf("device enroll: %d %q %s %v", r.status, r.header.Get("Enroll-Error"), r.body, r.err)
+	}
+	return device{tlsCert(r.certs, key), pq}
+}
+
+func wantRefusal(t *testing.T, what string, r result, status int, reason string) {
+	t.Helper()
+	if r.status != status || r.header.Get("Enroll-Error") != reason {
+		t.Errorf("%s: %d %q %s %v, want %d %s", what, r.status, r.header.Get("Enroll-Error"), r.body, r.err, status, reason)
+	}
+}
+
+func TestSignedMessage(t *testing.T) {
+	exporter := bytes.Repeat([]byte{1}, 32)
+	cert := []byte("certificate")
+	body := []byte("body")
+	got := signedMessage(exporter, cert, body, "POST", "/.well-known/est/wifi/simpleenroll")
+	if want := clientMessage(exporter, cert, body, "POST", "/.well-known/est/wifi/simpleenroll"); !bytes.Equal(got, want) {
+		t.Errorf("message differs from the protocol's")
+	}
+	if len(got) != 32+32+32+32+len("POST /.well-known/est/wifi/simpleenroll") {
+		t.Errorf("message length %d", len(got))
+	}
+	if got, want := signedMessage(exporter, nil, nil, "GET", "/p"), clientMessage(exporter, nil, nil, "GET", "/p"); !bytes.Equal(got, want) {
+		t.Errorf("message without certificate or body differs")
+	}
+}
+
+func TestMLDSAEnroll(t *testing.T) {
+	e := newMLDSAEnv(t)
+	code := e.code("alice", "Phone")
+	key := newKey(t, elliptic.P384())
+	csr := csrBody(t, key, "x")
+
+	// None of these use up the code.
+	wantRefusal(t, "no ML-DSA key", e.send(signedReq{path: "device/simpleenroll", bearer: code, body: csr}),
+		403, "ml_dsa_key_required")
+	k65, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRefusal(t, "ML-DSA-65 key", e.send(signedReq{path: "device/simpleenroll", bearer: code, body: csr,
+		newKey: genMLDSAKey(t), newKeyChain: keyChain(t, k65)}), 400, "bad_ml_dsa_key")
+	pq := genMLDSAKey(t)
+	wantRefusal(t, "proof over another path", e.send(signedReq{path: "device/simpleenroll", bearer: code, body: csr,
+		newKey: pq, sign: func(m []byte) []byte {
+			return bytes.Replace(m, []byte("simpleenroll"), []byte("simplereenroll"), 1)
+		}}), 400, "bad_ml_dsa_key")
+	wantRefusal(t, "no proof", e.send(signedReq{path: "device/simpleenroll", bearer: code, body: csr,
+		newKey: pq, headers: func(h http.Header) { h.Del("ML-DSA-Key-Proof") }}), 400, "bad_ml_dsa_key")
+	wantRefusal(t, "not a certificate", e.send(signedReq{path: "device/simpleenroll", bearer: code, body: csr,
+		newKey: pq, newKeyChain: base64.StdEncoding.EncodeToString([]byte("junk"))}), 400, "bad_ml_dsa_key")
+
+	r := e.send(signedReq{path: "device/simpleenroll", bearer: code, body: csr, newKey: pq})
+	if r.status != 200 {
+		t.Fatalf("enroll with ML-DSA key: %d %s", r.status, r.body)
+	}
+	if !strings.Contains(e.logs.String(), `"ml_dsa_key":"`) {
+		t.Error("enroll_device doesn't log the ML-DSA key")
+	}
+	// A P-256 device key is fine with an ML-DSA key when attestation is
+	// off.
+	key256 := newKey(t, elliptic.P256())
+	if r := e.send(signedReq{path: "device/simpleenroll", bearer: e.code("alice", "Phone 2"),
+		body: csrBody(t, key256, "x"), newKey: genMLDSAKey(t)}); r.status != 200 {
+		t.Errorf("P-256 with ML-DSA key: %d %s", r.status, r.body)
+	}
+}
+
+func TestMLDSASignedRequests(t *testing.T) {
+	e := newMLDSAEnv(t)
+	d := e.enrollMLDSA("alice")
+	wifi := func() []byte { return csrBody(t, newKey(t, elliptic.P384()), "x") }
+
+	if r := e.send(signedReq{path: "wifi/simpleenroll", body: wifi(), cert: d.cert, key: d.key}); r.status != 200 {
+		t.Fatalf("signed wifi/simpleenroll: %d %s", r.status, r.body)
+	}
+	wantRefusal(t, "unsigned", e.send(signedReq{path: "wifi/simpleenroll", body: wifi(), cert: d.cert}),
+		401, "bad_signature")
+	wantRefusal(t, "signed by another key", e.send(signedReq{path: "wifi/simpleenroll", body: wifi(),
+		cert: d.cert, key: genMLDSAKey(t)}), 401, "bad_signature")
+	wantRefusal(t, "signed for another path", e.send(signedReq{path: "wifi/simpleenroll", body: wifi(),
+		cert: d.cert, key: d.key, sign: func(m []byte) []byte {
+			return bytes.Replace(m, []byte("wifi/simpleenroll"), []byte("wifi/confirm"), 1)
+		}}), 401, "bad_signature")
+	wantRefusal(t, "signed for another body", e.send(signedReq{path: "wifi/simpleenroll", body: wifi(),
+		cert: d.cert, key: d.key, sign: func(m []byte) []byte {
+			h := sha256.Sum256(wifi())
+			out := bytes.Clone(m)
+			copy(out[32+64:], h[:])
+			return out
+		}}), 401, "bad_signature")
+	wantRefusal(t, "signed for another connection", e.send(signedReq{path: "wifi/simpleenroll", body: wifi(),
+		cert: d.cert, key: d.key, sign: func(m []byte) []byte {
+			out := bytes.Clone(m)
+			out[32] ^= 1
+			return out
+		}}), 401, "bad_signature")
+	wantRefusal(t, "two signatures", e.send(signedReq{path: "wifi/simpleenroll", body: wifi(),
+		cert: d.cert, key: d.key, headers: func(h http.Header) {
+			h.Add("ML-DSA-Signature", h.Get("ML-DSA-Signature"))
+		}}), 401, "bad_signature")
+
+	// A replayed signature from an earlier connection doesn't verify.
+	var captured string
+	body := wifi()
+	e.send(signedReq{path: "wifi/simpleenroll", body: body, cert: d.cert, key: d.key,
+		headers: func(h http.Header) { captured = h.Get("ML-DSA-Signature") }})
+	wantRefusal(t, "replayed", e.send(signedReq{path: "wifi/simpleenroll", body: body, cert: d.cert,
+		headers: func(h http.Header) { h.Set("ML-DSA-Signature", captured) }}), 401, "bad_signature")
+
+	// None of that disabled the device.
+	if r := e.send(signedReq{path: "wifi/simpleenroll", body: wifi(), cert: d.cert, key: d.key}); r.status != 200 {
+		t.Errorf("after refused signatures: %d %s", r.status, r.body)
+	}
+	if !strings.Contains(e.logs.String(), `"reason":"bad_signature"`) {
+		t.Error("bad_signature not logged")
+	}
+}
+
+func TestMLDSAReenroll(t *testing.T) {
+	e := newMLDSAEnv(t)
+	d := e.enrollMLDSA("alice")
+	newEC := newKey(t, elliptic.P384())
+	csr := csrBody(t, newEC, "x")
+
+	wantRefusal(t, "renewal without a new ML-DSA key", e.send(signedReq{path: "device/simplereenroll", body: csr,
+		cert: d.cert, key: d.key}), 403, "ml_dsa_key_required")
+	wantRefusal(t, "renewal with the current ML-DSA key", e.send(signedReq{path: "device/simplereenroll", body: csr,
+		cert: d.cert, key: d.key, newKey: d.key}), 400, "bad_ml_dsa_key")
+	wantRefusal(t, "unsigned renewal", e.send(signedReq{path: "device/simplereenroll", body: csr,
+		cert: d.cert, newKey: genMLDSAKey(t)}), 401, "bad_signature")
+
+	pq := genMLDSAKey(t)
+	r := e.send(signedReq{path: "device/simplereenroll", body: csr, cert: d.cert, key: d.key, newKey: pq})
+	if r.status != 200 {
+		t.Fatalf("renewal: %d %s", r.status, r.body)
+	}
+	renewed := device{tlsCert(r.certs, newEC), pq}
+	wantRefusal(t, "renewed credential with the old ML-DSA key", e.send(signedReq{path: "wifi/simpleenroll",
+		body: csrBody(t, newKey(t, elliptic.P384()), "x"), cert: renewed.cert, key: d.key}), 401, "bad_signature")
+	if r := e.send(signedReq{path: "wifi/simpleenroll", body: csrBody(t, newKey(t, elliptic.P384()), "x"),
+		cert: renewed.cert, key: renewed.key}); r.status != 200 {
+		t.Fatalf("renewed credential: %d %s", r.status, r.body)
+	}
+
+	// The old credential is superseded now. Without its ML-DSA key it
+	// changes nothing: not a reuse alarm, the device stays enabled.
+	wantRefusal(t, "superseded credential, unsigned", e.send(signedReq{path: "wifi/simpleenroll",
+		body: csrBody(t, newKey(t, elliptic.P384()), "x"), cert: d.cert}), 401, "bad_signature")
+	if r := e.send(signedReq{path: "wifi/simpleenroll", body: csrBody(t, newKey(t, elliptic.P384()), "x"),
+		cert: renewed.cert, key: renewed.key}); r.status != 200 {
+		t.Fatalf("after an unsigned superseded credential: %d %s", r.status, r.body)
+	}
+	// With its ML-DSA key it is a copy of the whole credential.
+	wantRefusal(t, "superseded credential, signed", e.send(signedReq{path: "wifi/simpleenroll",
+		body: csrBody(t, newKey(t, elliptic.P384()), "x"), cert: d.cert, key: d.key}), 403, "credential_reuse")
+}
+
+// Without require_ml_dsa_key, credentials without a key keep working, but
+// one with a key always needs it.
+func TestMLDSAOptional(t *testing.T) {
+	e := newEnv(t)
+	legacyCert, _ := e.enrollDevice("alice")
+	legacy := device{cert: legacyCert}
+	if r := e.send(signedReq{path: "wifi/simpleenroll", body: csrBody(t, newKey(t, elliptic.P384()), "x"),
+		cert: legacy.cert}); r.status != 200 {
+		t.Fatalf("credential without ML-DSA key: %d %s", r.status, r.body)
+	}
+	d := e.enrollMLDSA("alice")
+	wantRefusal(t, "unsigned with a key", e.send(signedReq{path: "wifi/simpleenroll",
+		body: csrBody(t, newKey(t, elliptic.P384()), "x"), cert: d.cert}), 401, "bad_signature")
+	wantRefusal(t, "renewal dropping the key", e.send(signedReq{path: "device/simplereenroll",
+		body: csrBody(t, newKey(t, elliptic.P384()), "x"), cert: d.cert, key: d.key}), 403, "ml_dsa_key_required")
+
+	// A credential without a key can add one by renewing.
+	newEC := newKey(t, elliptic.P384())
+	pq := genMLDSAKey(t)
+	r := e.send(signedReq{path: "device/simplereenroll", body: csrBody(t, newEC, "x"), cert: legacy.cert, newKey: pq})
+	if r.status != 200 {
+		t.Fatalf("renewal adding a key: %d %s", r.status, r.body)
+	}
+	upgraded := device{tlsCert(r.certs, newEC), pq}
+	wantRefusal(t, "upgraded credential unsigned", e.send(signedReq{path: "wifi/simpleenroll",
+		body: csrBody(t, newKey(t, elliptic.P384()), "x"), cert: upgraded.cert}), 401, "bad_signature")
+
+	// Once keys are required, a credential without one is refused, and
+	// that doesn't disable the device.
+	other, _ := e.enrollDevice("carol")
+	e.svc.cfg.RequireMLDSAKey = true
+	wantRefusal(t, "credential without key, required", e.send(signedReq{path: "wifi/simpleenroll",
+		body: csrBody(t, newKey(t, elliptic.P384()), "x"), cert: other}), 403, "ml_dsa_key_required")
+	if r := e.send(signedReq{path: "wifi/simpleenroll", body: csrBody(t, newKey(t, elliptic.P384()), "x"),
+		cert: upgraded.cert, key: upgraded.key}); r.status != 200 {
+		t.Errorf("credential with key, required: %d %s", r.status, r.body)
+	}
+}
+
+func TestMLDSAAttestation(t *testing.T) {
+	e, root, inter := newAttestationEnv(t, false)
+	e.svc.cfg.RequireMLDSAKey = true
+	enroll := func(ecCurve elliptic.Curve, ecLevel int, pqDescription func(challenge []byte) []byte, pqChain func(pq *mldsa.PrivateKey, challenge []byte) string) result {
+		code := e.code("alice", "Phone")
+		challenge := sha256.Sum256([]byte(code))
+		ec := newKey(t, ecCurve)
+		pq := genMLDSAKey(t)
+		chain := ""
+		if pqChain != nil {
+			chain = pqChain(pq, challenge[:])
+		} else {
+			chain = attestationHeaderFor(t, root, inter, pq, pqDescription(challenge[:]))
+		}
+		return e.send(signedReq{path: "device/simpleenroll", bearer: code, body: csrBody(t, ec, "x"),
+			attestation: attestationHeaderFor(t, root, inter, ec,
+				attKeyDescriptionWith(challenge[:], testAppPackage, ecLevel, testBootKey, 1)),
+			newKey: pq, newKeyChain: chain})
+	}
+	tee := func(challenge []byte) []byte { return attKeyDescription(challenge) }
+
+	if r := enroll(elliptic.P384(), 1, tee, nil); r.status != 200 {
+		t.Fatalf("P-384 TEE + ML-DSA TEE: %d %s", r.status, r.body)
+	}
+	if !strings.Contains(e.logs.String(), `"ml_dsa_attestation_security_level":"TrustedEnvironment"`) {
+		t.Error("ML-DSA key's attestation not logged")
+	}
+	if r := enroll(elliptic.P256(), 2, tee, nil); r.status != 200 {
+		t.Errorf("P-256 StrongBox + ML-DSA TEE: %d %s", r.status, r.body)
+	}
+	wantRefusal(t, "P-256 in TEE", enroll(elliptic.P256(), 1, tee, nil), 400, "bad_csr")
+	wantRefusal(t, "ML-DSA key from another root of trust", enroll(elliptic.P384(), 1, func(challenge []byte) []byte {
+		return attKeyDescriptionWith(challenge, testAppPackage, 1, bytes.Repeat([]byte{0x77}, 32), 0)
+	}, nil), 403, "attestation_refused")
+	if !strings.Contains(e.logs.String(), "different roots of trust") {
+		t.Error("root of trust mismatch not the logged reason")
+	}
+	wantRefusal(t, "ML-DSA key with another challenge", enroll(elliptic.P384(), 1, func([]byte) []byte {
+		wrong := sha256.Sum256([]byte("wrong"))
+		return attKeyDescription(wrong[:])
+	}, nil), 403, "attestation_refused")
+	wantRefusal(t, "unattested ML-DSA key", enroll(elliptic.P384(), 1, nil,
+		func(pq *mldsa.PrivateKey, _ []byte) string { return keyChain(t, pq) }), 403, "attestation_refused")
+}
+
+// Two full chains and two signatures fit in the server's header limit.
+func TestHeaderLimit(t *testing.T) {
+	if need := 2*maxAttestationHeader + 2*maxSignatureHeader + 4<<10; need > maxHeaderBytes {
+		t.Errorf("headers may need %d bytes, limit %d", need, maxHeaderBytes)
+	}
+	if n := base64.StdEncoding.EncodedLen(mldsa.MLDSA87SignatureSize); n > maxSignatureHeader {
+		t.Errorf("signature header %d > %d", n, maxSignatureHeader)
+	}
+}

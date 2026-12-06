@@ -425,7 +425,10 @@ func issueFailure(err error) error {
 // current when the certificate is recorded. sign returns the certificate
 // followed by the CA chain, and for a renewal the unused credentials that
 // recording it superseded (store.AddCertificate).
-func (s *Service) sign(ctx context.Context, p profile, dev store.Device, presented string, csr *x509.CertificateRequest) ([]*x509.Certificate, []string, error) {
+//
+// mldsaKey is a new device credential's ML-DSA key (DER
+// SubjectPublicKeyInfo), recorded with it; nil for none.
+func (s *Service) sign(ctx context.Context, p profile, dev store.Device, presented string, csr *x509.CertificateRequest, mldsaKey []byte) ([]*x509.Certificate, []string, error) {
 	name, err := s.bao.EnabledUser(ctx, dev.Username)
 	if errors.Is(err, openbao.ErrUserNotEnabled) {
 		return nil, nil, fail(403, "user_disabled", "user is not enabled", nil)
@@ -478,7 +481,7 @@ func (s *Service) sign(ctx context.Context, p profile, dev store.Device, present
 	// away, so the database matches OpenBao.
 	superseded, err := s.store.AddCertificate(ctx, store.Certificate{
 		Serial: serial, Kind: p.kind, DeviceID: dev.ID,
-		Issued: s.now(), NotAfter: signed.Certificate.NotAfter,
+		Issued: s.now(), NotAfter: signed.Certificate.NotAfter, MLDSAKey: mldsaKey,
 	}, presented)
 	if err != nil {
 		s.revokeUnrecorded(ctx, p.mount, serial)
@@ -506,8 +509,9 @@ func (s *Service) revokeUnrecorded(ctx context.Context, mount, serial string) {
 }
 
 // EnrollDevice consumes a one-time code, creates a device and issues its
-// device credential. The CSR must have been checked already.
-func (s *Service) EnrollDevice(ctx context.Context, code string, csr *x509.CertificateRequest) (store.Device, []*x509.Certificate, error) {
+// device credential with the ML-DSA key mldsaKey (nil for none). The CSR
+// and the key must have been checked already.
+func (s *Service) EnrollDevice(ctx context.Context, code string, csr *x509.CertificateRequest, mldsaKey []byte) (store.Device, []*x509.Certificate, error) {
 	dev, err := s.store.UseCode(ctx, hashCode(code), newDeviceID(), s.now())
 	switch {
 	case errors.Is(err, store.ErrCodeInvalid):
@@ -519,7 +523,7 @@ func (s *Service) EnrollDevice(ctx context.Context, code string, csr *x509.Certi
 	case err != nil:
 		return dev, nil, fail(500, "store_error", "internal error", err)
 	}
-	certs, _, err := s.sign(ctx, s.deviceProfile(), dev, "", csr)
+	certs, _, err := s.sign(ctx, s.deviceProfile(), dev, "", csr, mldsaKey)
 	if err != nil {
 		if derr := s.store.DeleteDevice(context.WithoutCancel(ctx), dev.ID); derr != nil {
 			s.log.Error("store_error", "device", dev.ID, "error", derr.Error())
@@ -530,47 +534,53 @@ func (s *Service) EnrollDevice(ctx context.Context, code string, csr *x509.Certi
 }
 
 // Authenticate maps a verified client certificate to an enabled device
-// and returns the certificate's serial. verified must come from
+// and returns the credential's record. verified must come from
 // tls.ConnectionState.VerifiedChains, so the certificate chains to
-// device_ca_file.
-func (s *Service) Authenticate(ctx context.Context, verified [][]*x509.Certificate) (store.Device, string, error) {
+// device_ca_file. verify checks the request's ML-DSA signature with the
+// credential's key; it runs before anything is recorded or a superseded
+// credential is treated as reuse, so a forged EC key alone changes
+// nothing.
+func (s *Service) Authenticate(ctx context.Context, verified [][]*x509.Certificate, verify func(store.Certificate) error) (store.Device, store.Certificate, error) {
 	if len(verified) == 0 || len(verified[0]) == 0 {
-		return store.Device{}, "", fail(401, "no_client_cert", "client certificate required", nil)
+		return store.Device{}, store.Certificate{}, fail(401, "no_client_cert", "client certificate required", nil)
 	}
 	leaf := verified[0][0]
 	if len(leaf.URIs) != 1 || leaf.URIs[0].Scheme != "urn" || !strings.HasPrefix(leaf.URIs[0].Opaque, "uuid:") {
-		return store.Device{}, "", fail(401, "unknown_cert", "unknown client certificate", nil)
+		return store.Device{}, store.Certificate{}, fail(401, "unknown_cert", "unknown client certificate", nil)
 	}
 	id := strings.TrimPrefix(leaf.URIs[0].Opaque, "uuid:")
 	if !uuidPattern.MatchString(id) {
-		return store.Device{}, "", fail(401, "unknown_cert", "unknown client certificate", nil)
+		return store.Device{}, store.Certificate{}, fail(401, "unknown_cert", "unknown client certificate", nil)
 	}
 	dev, err := s.store.Device(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
-		return dev, "", fail(401, "unknown_cert", "unknown client certificate", nil)
+		return dev, store.Certificate{}, fail(401, "unknown_cert", "unknown client certificate", nil)
 	}
 	if err != nil {
-		return dev, "", fail(500, "store_error", "internal error", err)
+		return dev, store.Certificate{}, fail(500, "store_error", "internal error", err)
 	}
 	if dev.Disabled != nil {
-		return dev, "", fail(403, "device_disabled", "device is disabled", nil)
+		return dev, store.Certificate{}, fail(403, "device_disabled", "device is disabled", nil)
 	}
 	serial := openbao.SerialText(leaf.SerialNumber)
 	cert, err := s.store.Certificate(ctx, store.KindDevice, serial)
 	if errors.Is(err, store.ErrNotFound) || (err == nil && cert.DeviceID != dev.ID) {
-		return dev, "", fail(401, "unknown_cert", "unknown client certificate", nil)
+		return dev, store.Certificate{}, fail(401, "unknown_cert", "unknown client certificate", nil)
 	}
 	if err != nil {
-		return dev, "", fail(500, "store_error", "internal error", err)
+		return dev, store.Certificate{}, fail(500, "store_error", "internal error", err)
 	}
 	if !strings.EqualFold(leaf.Subject.CommonName, dev.Username) {
-		return dev, "", fail(401, "unknown_cert", "unknown client certificate", nil)
+		return dev, store.Certificate{}, fail(401, "unknown_cert", "unknown client certificate", nil)
+	}
+	if err := verify(cert); err != nil {
+		return dev, store.Certificate{}, err
 	}
 	if cert.Revoked != nil || cert.Superseded != nil {
-		return dev, "", s.credentialReuse(ctx, dev, cert)
+		return dev, store.Certificate{}, s.credentialReuse(ctx, dev, cert)
 	}
 	if !s.now().Before(cert.NotAfter) {
-		return dev, "", fail(401, "expired_cert", "client certificate expired", nil)
+		return dev, store.Certificate{}, fail(401, "expired_cert", "client certificate expired", nil)
 	}
 	// Marks the credential used and supersedes the older ones, checking
 	// again in the transaction that the device is enabled and the
@@ -578,19 +588,19 @@ func (s *Service) Authenticate(ctx context.Context, verified [][]*x509.Certifica
 	err = s.store.UseCredential(ctx, dev.ID, serial, s.now())
 	switch {
 	case errors.Is(err, store.ErrDeviceDisabled):
-		return dev, "", fail(403, "device_disabled", "device is disabled", nil)
+		return dev, store.Certificate{}, fail(403, "device_disabled", "device is disabled", nil)
 	case errors.Is(err, store.ErrSuperseded):
 		// Superseded since it was read above: read it again for when.
 		if cert, err = s.store.Certificate(ctx, store.KindDevice, serial); err != nil {
-			return dev, "", fail(500, "store_error", "internal error", err)
+			return dev, store.Certificate{}, fail(500, "store_error", "internal error", err)
 		}
-		return dev, "", s.credentialReuse(ctx, dev, cert)
+		return dev, store.Certificate{}, s.credentialReuse(ctx, dev, cert)
 	case errors.Is(err, store.ErrNotFound):
-		return dev, "", fail(401, "unknown_cert", "unknown client certificate", nil)
+		return dev, store.Certificate{}, fail(401, "unknown_cert", "unknown client certificate", nil)
 	case err != nil:
-		return dev, "", fail(500, "store_error", "internal error", err)
+		return dev, store.Certificate{}, fail(500, "store_error", "internal error", err)
 	}
-	return dev, serial, nil
+	return dev, cert, nil
 }
 
 // credentialReuse handles a superseded (or revoked) device credential
@@ -639,7 +649,7 @@ func (s *Service) credentialReuse(ctx context.Context, dev store.Device, cert st
 // EnrollWifi issues a Wi-Fi certificate to a device that authenticated
 // with the device credential presented.
 func (s *Service) EnrollWifi(ctx context.Context, dev store.Device, presented string, csr *x509.CertificateRequest) ([]*x509.Certificate, error) {
-	certs, _, err := s.sign(ctx, s.wifiProfile(), dev, presented, csr)
+	certs, _, err := s.sign(ctx, s.wifiProfile(), dev, presented, csr, nil)
 	return certs, err
 }
 
@@ -651,8 +661,8 @@ func (s *Service) EnrollWifi(ctx context.Context, dev store.Device, presented st
 // or someone else holds them. So a phone whose renewal answers got lost
 // can always renew again, and a copy of the credential can't keep an
 // unused renewal in reserve.
-func (s *Service) ReenrollDevice(ctx context.Context, dev store.Device, presented string, csr *x509.CertificateRequest) ([]*x509.Certificate, error) {
-	certs, unused, err := s.sign(ctx, s.deviceProfile(), dev, presented, csr)
+func (s *Service) ReenrollDevice(ctx context.Context, dev store.Device, presented string, csr *x509.CertificateRequest, mldsaKey []byte) ([]*x509.Certificate, error) {
+	certs, unused, err := s.sign(ctx, s.deviceProfile(), dev, presented, csr, mldsaKey)
 	if err != nil {
 		return nil, err
 	}

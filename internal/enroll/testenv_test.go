@@ -516,6 +516,12 @@ func (e *env) do(client *http.Client, req *http.Request) result {
 	if err != nil {
 		return result{err: err}
 	}
+	return e.result(resp)
+}
+
+// result reads a response, parsing the certificates of a 200.
+func (e *env) result(resp *http.Response) result {
+	e.t.Helper()
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	r := result{status: resp.StatusCode, body: string(raw), header: resp.Header}

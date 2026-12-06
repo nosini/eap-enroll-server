@@ -82,11 +82,14 @@ type Policy struct {
 
 // Result is what the audit log records about a successful verification.
 type Result struct {
-	SecurityLevel      string
-	VerifiedBootState  string
-	DeviceLocked       bool
-	VerifiedBootKey    string
-	AttestationVersion int
+	// SecurityLevel is the attestation security level, KeyMintSecurityLevel
+	// the key's.
+	SecurityLevel        string
+	KeyMintSecurityLevel string
+	VerifiedBootState    string
+	DeviceLocked         bool
+	VerifiedBootKey      string
+	AttestationVersion   int
 	// OSVersion, OSPatchLevel (YYYYMM), VendorPatchLevel and
 	// BootPatchLevel (YYYYMMDD) are 0 when the attestation lacks them.
 	OSVersion        int
@@ -261,7 +264,8 @@ func Verify(chain []*x509.Certificate, pub crypto.PublicKey, challenge []byte, p
 
 	res.AttestationVersion = kd.AttestationVersion
 	res.SecurityLevel = securityLevelName(int(kd.AttestationSecurityLevel))
-	keyMintLevel := securityLevelName(int(kd.KeyMintSecurityLevel))
+	res.KeyMintSecurityLevel = securityLevelName(int(kd.KeyMintSecurityLevel))
+	keyMintLevel := res.KeyMintSecurityLevel
 	// Only the two known hardware levels count; an unknown value is no
 	// proof of anything.
 	hardwareLevel := func(l asn1.Enumerated) bool {

@@ -102,6 +102,10 @@ type Config struct {
 	// KeyAttestation is optional; without it device credentials don't
 	// need hardware key attestation.
 	KeyAttestation *KeyAttestation `json:"key_attestation"`
+	// RequireMLDSAKey refuses device credentials without an ML-DSA key,
+	// and enrollments and renewals that don't register one. Without it,
+	// credentials that have an ML-DSA key still need it on every request.
+	RequireMLDSAKey bool `json:"require_ml_dsa_key"`
 }
 
 // hostname matches a DNS name (letters, digits, hyphens, dots).

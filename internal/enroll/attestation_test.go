@@ -119,7 +119,14 @@ func attKeyDescription(challenge []byte) []byte {
 
 // attKeyDescriptionFor is attKeyDescription naming another app package.
 func attKeyDescriptionFor(challenge []byte, appPackage string) []byte {
-	rootOfTrust := attSequence(attOctets(testBootKey), attBoolean(true), attEnumerated(1))
+	return attKeyDescriptionWith(challenge, appPackage, 1, testBootKey, 1)
+}
+
+// attKeyDescriptionWith is attKeyDescription with a given app package,
+// security level (both; 1 TEE, 2 StrongBox), verified-boot key and boot
+// state (0 Verified, 1 SelfSigned).
+func attKeyDescriptionWith(challenge []byte, appPackage string, level int, bootKey []byte, bootState int) []byte {
+	rootOfTrust := attSequence(attOctets(bootKey), attBoolean(true), attEnumerated(bootState))
 	now := time.Now().UTC()
 	patchMonth := now.Year()*100 + int(now.Month())
 	hardware := attAuthorizationList(
@@ -138,9 +145,9 @@ func attKeyDescriptionFor(challenge []byte, appPackage string) []byte {
 	software := attAuthorizationList(attField{709, attOctets(appID)})
 	return attSequence(
 		attInteger(200),
-		attEnumerated(1),
+		attEnumerated(level),
 		attInteger(300),
-		attEnumerated(1),
+		attEnumerated(level),
 		attOctets(challenge),
 		attOctets(nil),
 		software,

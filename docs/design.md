@@ -71,6 +71,14 @@ the phone's keystore and that only this service trusts.
   copied credential is limited by the reuse detection above, by the
   per-device issuance caps and by `eap-enroll disable`; it is not
   prevented.
+- Each device credential's key is EC, usually P-256 in StrongBox,
+  because Android can't use ML-DSA for TLS client certificates and
+  StrongBox has no ML-DSA. So each credential also has an ML-DSA-87 key
+  in the phone's TEE, recorded in the database with the credential, and
+  every request made with the credential carries an ML-DSA signature
+  bound to the TLS connection by an exporter value ([ML-DSA
+  keys](#ml-dsa-keys)). Using a credential takes both keys; someone who
+  can forge the EC key alone gets only 401 `bad_signature`.
 - The phone learns which CA to trust for the service from the QR code
   (fingerprint), not on first use.
 - The username in a certificate always comes from the service's records
@@ -128,7 +136,9 @@ Before anything is signed:
 
 - The CSR parses, its signature verifies with its own key, and the key
   is ECDSA on an allowed curve (Wi-Fi: P-384, as the RADIUS role
-  requires; device: P-256 or P-384).
+  requires; device: P-256 or P-384). A P-256 device key that comes with
+  an ML-DSA key must, with `key_attestation`, be attested in StrongBox
+  at both security levels; a TEE key has no reason to be P-256.
 - A CSR is checked before a code is consumed, so a broken client doesn't
   burn codes.
 
@@ -289,6 +299,69 @@ failing the whole list; a list without a single usable entry counts as
 not loaded. Entries that spell the same serial differently keep the
 status that refuses.
 
+## ML-DSA keys
+
+A device credential's ML-DSA key is registered by the
+`device/simpleenroll` or `device/simplereenroll` that issues it
+(`ML-DSA-Key`: the Keystore chain, leaf first, its leaf's key being
+ML-DSA-87; `ML-DSA-Key-Proof`: a request signature made with it) and
+stored with the credential as a DER SubjectPublicKeyInfo (schema
+version 3). It is not put into a second certificate: OpenBao would need
+an ML-DSA role, the certificate would add ~10 KB per renewal, and the
+service only ever trusts its own database for which key belongs to
+which credential anyway.
+
+The signature covers a fixed label, 32 bytes exported from the TLS
+connection (`EXPORTER-eap-enroll-request-signature`, RFC 8446 section
+7.5), the SHA-256 of the presented client certificate, the SHA-256 of
+the body, and the method and path (docs/protocol.md has the exact
+bytes). Pure ML-DSA, empty context. The exporter value makes a
+signature useless on any other connection, so replaying it fails, and
+so does relaying it through a connection intercepted with a forged
+server certificate; the service needs no nonces or other state for it.
+A server challenge was the alternative; it costs a round trip and
+state, and doesn't stop the relay.
+
+Checks:
+
+- Every request with a credential that has an ML-DSA key must carry a
+  valid `ML-DSA-Signature`, whatever the configuration. The signature
+  is checked in `Authenticate` after the credential is found and before
+  anything else: before a superseded credential counts as reuse and
+  before its first use supersedes older ones. So a forged EC key with
+  no ML-DSA key can't disable a device or retire the owner's
+  credential. A bad signature is 401 `bad_signature`, charged to the
+  device's rate limit and logged as a warning; it doesn't disable the
+  device, since it may also be an app bug.
+- `require_ml_dsa_key` refuses credentials without a key (403
+  `ml_dsa_key_required`, at once, also for devices enrolled before; they
+  need a new code) and enrollments and renewals without `ML-DSA-Key`.
+  Without it, devices that have no key keep working, and their next
+  renewal may add one.
+- A renewal of a credential with a key needs a new key, different from
+  the current one (with attestation it must be new anyway, as the
+  challenge names the presented credential).
+- With `key_attestation`, the ML-DSA key's chain is verified like the EC
+  key's, with the same challenge and policy except `require_strongbox`
+  (StrongBox has no ML-DSA). Both attestations must name the same
+  verified-boot key, boot state and lock state. This doesn't prove the
+  two keys are on the same phone (attestations carry no device
+  identity), only that the same app on a phone in the same state made
+  both for this code or credential.
+- None of the ML-DSA checks uses up a one-time code: they run before it
+  is used, like the attestation.
+
+The request headers grow to about 35–45 KB with two chains and two
+signatures; `MaxHeaderBytes` is 64 KiB, and each chain header is
+limited to 16 KiB.
+
+Composite ML-DSA signatures (one X.509 key and signature combining
+ML-DSA and ECDSA) were considered and not used: Android's TLS stack
+can't sign with them, KeyMint has no composite keys (the two halves
+would live in StrongBox and the TEE anyway), and Go's crypto/x509 and
+crypto/tls don't implement them. TLS client authentication with the EC
+key plus the exporter-bound ML-DSA signature already requires both.
+
 ## Rate limits
 
 In memory, for unauthenticated requests, per client IP address (IPv6 per
@@ -354,6 +427,7 @@ JSON lines on standard error (the journal): `code_created`,
 `device_disabled`, `credential_reuse`, `credential_superseded`,
 `rate_limited`, `too_many_certificates`, `bad_request`, `bad_csr`,
 `body_too_large`, `bad_attestation`, `attestation_refused`,
+`bad_ml_dsa_key`, `bad_signature`, `ml_dsa_key_required`,
 `attestation_status_unavailable`, `unknown_serial`, `revoked_serial`,
 `expired_serial`, `openbao_error`, `openbao_wrong_certificate`,
 `store_error` or `internal_error`. Every refusal
@@ -365,10 +439,12 @@ Fields: remote
 address, device ID, username, label, serial, expiry, as far as known.
 Successful device enrollments also log the attestation security level,
 verified-boot state, device lock state, verified boot key, attestation
-version, OS version and patch levels.
+version, OS version and patch levels, and `ml_dsa_key`: the SHA-256 of
+the new ML-DSA key's SubjectPublicKeyInfo (`false` without one), with
+its attestation and KeyMint security levels.
 
 Never logged: codes or their hashes, CSRs, certificates, key
-attestation chains, tokens, AppRole IDs, OpenBao response bodies (only
+attestation chains, ML-DSA keys and signatures, tokens, AppRole IDs, OpenBao response bodies (only
 status and OpenBao's error strings).
 
 ## Storage
@@ -376,7 +452,7 @@ status and OpenBao's error strings).
 SQLite (WAL) with three tables: one-time codes (hash, user, label,
 expiry, used), devices (ID, user, label, created, disabled), and issued
 certificates (kind, serial, device, expiry, revoked, and for device
-credentials first use and superseded). The schema has a version and is
+credentials first use, superseded and the ML-DSA key). The schema has a version and is
 migrated when the service or an admin command opens an older database.
 The server and the admin commands use the same file and wait up to 10
 seconds for each other's locks, also when they open a new or older

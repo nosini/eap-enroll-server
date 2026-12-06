@@ -479,7 +479,7 @@ func TestMigrateFromVersion1(t *testing.T) {
 	if err != nil || old.Superseded == nil || old.Superseded.Unix() != 5 {
 		t.Errorf("revoked device credential after migration: %+v %v", old, err)
 	}
-	if c, err := s.Certificate(ctx, KindDevice, "new"); err != nil || c.Superseded != nil || c.Used != nil {
+	if c, err := s.Certificate(ctx, KindDevice, "new"); err != nil || c.Superseded != nil || c.Used != nil || c.MLDSAKey != nil {
 		t.Errorf("current device credential after migration: %+v %v", c, err)
 	}
 	if c, err := s.Certificate(ctx, KindWifi, "w"); err != nil || c.Superseded != nil {
@@ -491,6 +491,34 @@ func TestMigrateFromVersion1(t *testing.T) {
 	var version int
 	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != schemaVersion {
 		t.Errorf("version %d %v", version, err)
+	}
+}
+
+// A device credential keeps its ML-DSA key; one without has none.
+func TestCertificateMLDSAKey(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	if err := s.CreateCode(ctx, []byte("h"), "alice", "Phone", now, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UseCode(ctx, []byte("h"), "d", now); err != nil {
+		t.Fatal(err)
+	}
+	key := []byte{0x30, 0x03, 0x02, 0x01, 0x01}
+	for _, c := range []Certificate{
+		{Serial: "a", Kind: KindDevice, DeviceID: "d", Issued: now, NotAfter: now.Add(time.Hour), MLDSAKey: key},
+		{Serial: "b", Kind: KindWifi, DeviceID: "d", Issued: now, NotAfter: now.Add(time.Hour)},
+	} {
+		if _, err := s.AddCertificate(ctx, c, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c, err := s.Certificate(ctx, KindDevice, "a"); err != nil || string(c.MLDSAKey) != string(key) {
+		t.Errorf("credential with a key: %x %v", c.MLDSAKey, err)
+	}
+	if c, err := s.Certificate(ctx, KindWifi, "b"); err != nil || c.MLDSAKey != nil {
+		t.Errorf("certificate without a key: %x %v", c.MLDSAKey, err)
 	}
 }
 

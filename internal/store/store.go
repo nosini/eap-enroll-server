@@ -61,7 +61,7 @@ func limits(kind string) (valid, issued int) {
 }
 
 // schemaVersion is stored in PRAGMA user_version.
-const schemaVersion = 2
+const schemaVersion = 3
 
 // schema creates the current version in an empty database.
 var schema = []string{
@@ -89,6 +89,7 @@ var schema = []string{
 		revoked INTEGER,
 		used INTEGER,
 		superseded INTEGER,
+		mldsa_key BLOB,
 		PRIMARY KEY (kind, serial)
 	) STRICT`,
 	`CREATE INDEX certificates_device ON certificates(device_id)`,
@@ -103,6 +104,11 @@ var migrations = [][]string{
 		`ALTER TABLE certificates ADD COLUMN used INTEGER`,
 		`ALTER TABLE certificates ADD COLUMN superseded INTEGER`,
 		`UPDATE certificates SET superseded = revoked WHERE kind = 'device' AND revoked IS NOT NULL`,
+	},
+	// 2 -> 3: device credentials may have an ML-DSA key that signs their
+	// requests. Existing ones have none.
+	{
+		`ALTER TABLE certificates ADD COLUMN mldsa_key BLOB`,
 	},
 }
 
@@ -119,6 +125,8 @@ type Device struct {
 // separators (openbao.SerialText). Used and Superseded are only set for
 // device credentials: when the credential first authenticated, and when
 // a newer one took its place, after which presenting it is reuse.
+// MLDSAKey is a device credential's ML-DSA public key (DER
+// SubjectPublicKeyInfo), nil if it has none.
 type Certificate struct {
 	Serial     string
 	Kind       string
@@ -128,6 +136,7 @@ type Certificate struct {
 	Revoked    *time.Time
 	Used       *time.Time
 	Superseded *time.Time
+	MLDSAKey   []byte
 }
 
 // Store is an open database.
@@ -360,8 +369,8 @@ func (s *Store) AddCertificate(ctx context.Context, c Certificate, presented str
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO certificates (serial, kind, device_id, issued, not_after) VALUES (?, ?, ?, ?, ?)`,
-		c.Serial, c.Kind, c.DeviceID, unix(c.Issued), unix(c.NotAfter)); err != nil {
+		`INSERT INTO certificates (serial, kind, device_id, issued, not_after, mldsa_key) VALUES (?, ?, ?, ?, ?, ?)`,
+		c.Serial, c.Kind, c.DeviceID, unix(c.Issued), unix(c.NotAfter), c.MLDSAKey); err != nil {
 		return nil, err
 	}
 	if c.Kind == KindDevice && presented != "" {
@@ -451,9 +460,9 @@ func readCertificate(ctx context.Context, q queryer, kind, serial string) (Certi
 		revoked, used, superseded sql.NullInt64
 	)
 	err := q.QueryRowContext(ctx,
-		`SELECT serial, kind, device_id, issued, not_after, revoked, used, superseded
+		`SELECT serial, kind, device_id, issued, not_after, revoked, used, superseded, mldsa_key
 		 FROM certificates WHERE kind = ? AND serial = ?`,
-		kind, serial).Scan(&c.Serial, &c.Kind, &c.DeviceID, &issued, &notAfter, &revoked, &used, &superseded)
+		kind, serial).Scan(&c.Serial, &c.Kind, &c.DeviceID, &issued, &notAfter, &revoked, &used, &superseded, &c.MLDSAKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Certificate{}, ErrNotFound
 	}

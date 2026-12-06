@@ -8,10 +8,13 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,9 +41,13 @@ const maxBody = 16 << 10
 // maxConfirmBody bounds a wifi/confirm body, a serial in hex.
 const maxConfirmBody = 256
 
-// maxAttestationHeader matches the server's MaxHeaderBytes. A larger
-// header is refused with 400 rather than reaching the TLS stack.
+// maxAttestationHeader bounds each certificate chain header
+// (Key-Attestation, ML-DSA-Key). A larger one is refused with 400.
 const maxAttestationHeader = 16 << 10
+
+// maxHeaderBytes is the server's limit for all request headers: two
+// chains and two ML-DSA-87 signatures fit well below it.
+const maxHeaderBytes = 64 << 10
 
 const estPrefix = "/.well-known/est/"
 
@@ -80,7 +87,7 @@ func (s *Service) Handler() (http.Handler, error) {
 			return nil, err
 		}
 		mux.HandleFunc("GET "+estPrefix+"wifi/profile", s.authenticated("wifi_profile",
-			func(w http.ResponseWriter, r *http.Request, dev store.Device, _ string) {
+			func(w http.ResponseWriter, r *http.Request, _ authRequest) {
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("Cache-Control", "no-store")
 				w.Write(profile)
@@ -138,8 +145,8 @@ func (s *Service) rateLimited(w http.ResponseWriter, r *http.Request, event stri
 	s.refuse(w, r, event, fail(429, "rate_limited", "too many requests", nil))
 }
 
-// readCSR reads and checks the request body.
-func readCSR(w http.ResponseWriter, r *http.Request, p profile) (*x509.CertificateRequest, error) {
+// readBody reads the request body, at most maxBody bytes.
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
@@ -148,6 +155,11 @@ func readCSR(w http.ResponseWriter, r *http.Request, p profile) (*x509.Certifica
 	if err != nil {
 		return nil, fail(400, "bad_request", "could not read request", nil)
 	}
+	return body, nil
+}
+
+// readCSR checks the request body as a CSR.
+func readCSR(body []byte, p profile) (*x509.CertificateRequest, error) {
 	csr, err := parseCSR(body, p)
 	if err != nil {
 		return nil, fail(400, "bad_csr", err.Error(), nil)
@@ -155,39 +167,82 @@ func readCSR(w http.ResponseWriter, r *http.Request, p profile) (*x509.Certifica
 	return csr, nil
 }
 
-// attestationChain parses the Key-Attestation header: standard base64
-// of the concatenated DER certificates, leaf first.
-func attestationChain(r *http.Request) ([]*x509.Certificate, error) {
-	h := r.Header.Get("Key-Attestation")
-	if h == "" {
-		return nil, errors.New("missing Key-Attestation header")
+// signedRequest is what a request signature covers; message is nil for a
+// request that didn't come over TLS.
+func signedRequest(r *http.Request, body []byte) ([]byte, error) {
+	if r.TLS == nil {
+		return nil, nil
 	}
-	if len(h) > maxAttestationHeader {
-		return nil, fmt.Errorf("Key-Attestation header is longer than %d bytes", maxAttestationHeader)
-	}
-	if strings.ContainsAny(h, "\r\n") {
-		return nil, errors.New("Key-Attestation header contains a line break")
-	}
-	der, err := base64.StdEncoding.Strict().DecodeString(h)
+	m, err := requestMessage(r, body)
 	if err != nil {
-		return nil, fmt.Errorf("Key-Attestation header is not standard base64: %w", err)
+		return nil, fail(500, "internal_error", "internal error", err)
 	}
-	certs, err := x509.ParseCertificates(der)
-	if err != nil {
-		return nil, fmt.Errorf("Key-Attestation header is not a certificate chain: %w", err)
-	}
-	if len(certs) == 0 {
-		return nil, errors.New("Key-Attestation header has no certificates")
-	}
-	return certs, nil
+	return m, nil
 }
 
-func (s *Service) verifyAttestation(r *http.Request, pub crypto.PublicKey, challenge []byte) (attest.Result, error) {
-	chain, err := attestationChain(r)
+// readNewKey reads the ML-DSA key a device/simpleenroll or
+// device/simplereenroll registers. current is the presented credential's
+// key (nil for none or for an enrollment): a credential with a key can
+// only be renewed with a new, different one.
+func (s *Service) readNewKey(r *http.Request, message, current []byte) (*newMLDSAKey, error) {
+	k, err := readNewMLDSAKey(r, message)
 	if err != nil {
-		return attest.Result{}, fail(400, "bad_attestation", "invalid key attestation", err)
+		return nil, fail(400, "bad_ml_dsa_key", "invalid ML-DSA key", err)
 	}
-	res, err := attest.Verify(chain, pub, challenge, *s.attestation, s.attestStatus, s.now())
+	if k == nil {
+		if s.cfg.RequireMLDSAKey || len(current) > 0 {
+			return nil, fail(403, "ml_dsa_key_required", "an ML-DSA key is required", nil)
+		}
+		return nil, nil
+	}
+	if len(current) > 0 && bytes.Equal(k.spki, current) {
+		return nil, fail(400, "bad_ml_dsa_key", "invalid ML-DSA key",
+			errors.New("the new ML-DSA key is the current credential's"))
+	}
+	return k, nil
+}
+
+// checkDeviceKeys verifies the key attestations of a new device
+// credential (when required) and the P-256 rule: a P-256 device key that
+// comes with an ML-DSA key must be in StrongBox when attestation is
+// required. It returns the attestation results of the CSR's key and of
+// the ML-DSA key (nil without one).
+func (s *Service) checkDeviceKeys(r *http.Request, csr *x509.CertificateRequest, k *newMLDSAKey, challenge []byte) (attest.Result, *attest.Result, error) {
+	if s.attestation == nil {
+		return attest.Result{}, nil, nil
+	}
+	chain, err := certificateChain(r, "Key-Attestation")
+	if err != nil {
+		return attest.Result{}, nil, fail(400, "bad_attestation", "invalid key attestation", err)
+	}
+	res, err := s.verifyAttestation(chain, csr.PublicKey, challenge, *s.attestation)
+	if err != nil {
+		return res, nil, err
+	}
+	if k == nil {
+		return res, nil, nil
+	}
+	// StrongBox has no ML-DSA; require_strongbox is about the TLS key.
+	policy := *s.attestation
+	policy.RequireStrongBox = false
+	kres, err := s.verifyAttestation(k.chain, k.pub, challenge, policy)
+	if err != nil {
+		return res, nil, err
+	}
+	if kres.VerifiedBootKey != res.VerifiedBootKey || kres.VerifiedBootState != res.VerifiedBootState ||
+		kres.DeviceLocked != res.DeviceLocked {
+		return res, nil, fail(403, "attestation_refused", "key attestation refused",
+			errors.New("the device key and the ML-DSA key attestations name different roots of trust"))
+	}
+	if ec, ok := csr.PublicKey.(*ecdsa.PublicKey); ok && ec.Curve == elliptic.P256() &&
+		(res.SecurityLevel != "StrongBox" || res.KeyMintSecurityLevel != "StrongBox") {
+		return res, nil, fail(400, "bad_csr", "a P-256 device key must be in StrongBox; use P-384", nil)
+	}
+	return res, &kres, nil
+}
+
+func (s *Service) verifyAttestation(chain []*x509.Certificate, pub crypto.PublicKey, challenge []byte, policy attest.Policy) (attest.Result, error) {
+	res, err := attest.Verify(chain, pub, challenge, policy, s.attestStatus, s.now())
 	if err != nil {
 		if errors.Is(err, attest.ErrStatusUnavailable) {
 			return attest.Result{}, fail(502, "attestation_status_unavailable",
@@ -210,6 +265,30 @@ func attestationLogAttrs(res attest.Result) []any {
 		"attestation_vendor_patch_level", res.VendorPatchLevel,
 		"attestation_boot_patch_level", res.BootPatchLevel,
 	}
+}
+
+// keyLogAttrs logs the ML-DSA key a device credential got: the SHA-256 of
+// its SubjectPublicKeyInfo and, with attestation, its security levels.
+func keyLogAttrs(k *newMLDSAKey, res *attest.Result) []any {
+	if k == nil {
+		return []any{"ml_dsa_key", false}
+	}
+	sum := sha256.Sum256(k.spki)
+	attrs := []any{"ml_dsa_key", hex.EncodeToString(sum[:])}
+	if res != nil {
+		attrs = append(attrs,
+			"ml_dsa_attestation_security_level", res.SecurityLevel,
+			"ml_dsa_keymint_security_level", res.KeyMintSecurityLevel)
+	}
+	return attrs
+}
+
+// keySPKI is the key to record with a credential, nil for none.
+func keySPKI(k *newMLDSAKey) []byte {
+	if k == nil {
+		return nil
+	}
+	return k.spki
 }
 
 func (s *Service) respond(w http.ResponseWriter, certs []*x509.Certificate) {
@@ -295,23 +374,34 @@ func (s *Service) handleDeviceEnroll(w http.ResponseWriter, r *http.Request) {
 		s.refuse(w, r, event, fail(500, "store_error", "internal error", err))
 		return
 	}
-	// A bad CSR doesn't use up the code.
-	csr, err := readCSR(w, r, s.deviceProfile())
+	// Nothing up to EnrollDevice uses up the code: a bad CSR, ML-DSA key
+	// or attestation can be fixed and sent again with it.
+	body, err := readBody(w, r)
 	if err != nil {
 		s.refuse(w, r, event, err)
 		return
 	}
-	var attResult attest.Result
-	if s.attestation != nil {
-		// Checked before the code is used, so a refused attestation
-		// doesn't consume it.
-		attResult, err = s.verifyAttestation(r, csr.PublicKey, hashCode(code))
-		if err != nil {
-			s.refuse(w, r, event, err)
-			return
-		}
+	csr, err := readCSR(body, s.deviceProfile())
+	if err != nil {
+		s.refuse(w, r, event, err)
+		return
 	}
-	dev, certs, err := s.EnrollDevice(r.Context(), code, csr)
+	message, err := signedRequest(r, body)
+	if err != nil {
+		s.refuse(w, r, event, err)
+		return
+	}
+	newKey, err := s.readNewKey(r, message, nil)
+	if err != nil {
+		s.refuse(w, r, event, err)
+		return
+	}
+	attResult, keyResult, err := s.checkDeviceKeys(r, csr, newKey, hashCode(code))
+	if err != nil {
+		s.refuse(w, r, event, err)
+		return
+	}
+	dev, certs, err := s.EnrollDevice(r.Context(), code, csr, keySPKI(newKey))
 	if err != nil {
 		var f *Failure
 		if errors.As(err, &f) && f.Status == 401 {
@@ -325,21 +415,43 @@ func (s *Service) handleDeviceEnroll(w http.ResponseWriter, r *http.Request) {
 	if s.attestation != nil {
 		attrs = append(attrs, attestationLogAttrs(attResult)...)
 	}
+	attrs = append(attrs, keyLogAttrs(newKey, keyResult)...)
 	s.log.Info(event, attrs...)
 	s.respond(w, certs)
 }
 
+// authRequest is a request authenticated with a device credential.
+type authRequest struct {
+	dev  store.Device
+	cred store.Certificate // the credential presented
+	body []byte
+	// message is what the request's signatures cover.
+	message []byte
+}
+
 // authenticated wraps a handler that needs the device credential:
-// authentication, a per-device rate limit, the user check, and revoking
-// superseded device credentials in OpenBao. next gets the device and the
-// serial of the presented credential.
-func (s *Service) authenticated(event string, next func(http.ResponseWriter, *http.Request, store.Device, string)) http.HandlerFunc {
+// authentication including the ML-DSA request signature, a per-device
+// rate limit, the user check, and revoking superseded device credentials
+// in OpenBao. The body is read first, since the signature covers it.
+func (s *Service) authenticated(event string, next func(http.ResponseWriter, *http.Request, authRequest)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := readBody(w, r)
+		if err != nil {
+			s.refuse(w, r, event, err)
+			return
+		}
+		message, err := signedRequest(r, body)
+		if err != nil {
+			s.refuse(w, r, event, err)
+			return
+		}
 		var chains [][]*x509.Certificate
 		if r.TLS != nil {
 			chains = r.TLS.VerifiedChains
 		}
-		dev, serial, err := s.Authenticate(r.Context(), chains)
+		dev, cred, err := s.Authenticate(r.Context(), chains, func(cred store.Certificate) error {
+			return s.checkRequestSignature(r, cred, message)
+		})
 		if err != nil {
 			if ok, wait := s.authFailureAllowed(r, dev, err); !ok {
 				s.rateLimited(w, r, event, wait)
@@ -361,8 +473,31 @@ func (s *Service) authenticated(event string, next func(http.ResponseWriter, *ht
 		if err := s.retireSuperseded(r.Context(), dev); err != nil {
 			s.log.Error("revoke_failed", "device", dev.ID, "kind", store.KindDevice, "error", err.Error())
 		}
-		next(w, r, dev, serial)
+		next(w, r, authRequest{dev: dev, cred: cred, body: body, message: message})
 	}
+}
+
+// checkRequestSignature checks the ML-DSA-Signature of a request made with
+// the credential cred: required if the credential has an ML-DSA key, and
+// a credential without one is refused when the service requires keys.
+func (s *Service) checkRequestSignature(r *http.Request, cred store.Certificate, message []byte) error {
+	if len(cred.MLDSAKey) == 0 {
+		if s.cfg.RequireMLDSAKey {
+			return fail(403, "ml_dsa_key_required", "an ML-DSA key is required", nil)
+		}
+		return nil
+	}
+	pub, err := parseMLDSAKey(cred.MLDSAKey)
+	if err != nil {
+		return fail(500, "store_error", "internal error", fmt.Errorf("stored ML-DSA key: %w", err))
+	}
+	if message == nil {
+		return fail(401, "bad_signature", "invalid request signature", errors.New("not a TLS connection"))
+	}
+	if err := verifySignature(r, headerMLDSASignature, pub, message); err != nil {
+		return fail(401, "bad_signature", "invalid request signature", err)
+	}
+	return nil
 }
 
 // authFailureAllowed charges a failed authentication to a rate limit and
@@ -371,14 +506,18 @@ func (s *Service) authenticated(event string, next func(http.ResponseWriter, *ht
 // address, so a shared address can't lock out a phone that has one or
 // hide what happened to it:
 //   - credential_superseded is the device's credential, replaced while
-//     the connection was open; it is charged to the device.
+//     the connection was open; it is charged to the device, and so are
+//     bad_signature and ml_dsa_key_required, which come with a valid
+//     credential of the device.
 //   - credential_reuse has already disabled the device, and a server
 //     error isn't the client's doing; both are answered as they are.
 func (s *Service) authFailureAllowed(r *http.Request, dev store.Device, err error) (bool, time.Duration) {
 	var f *Failure
 	errors.As(err, &f)
 	switch {
-	case f != nil && f.Reason == "credential_superseded":
+	case f != nil && (f.Reason == "credential_superseded" || f.Reason == "bad_signature" ||
+		f.Reason == "ml_dsa_key_required"):
+		// A valid client certificate of this device.
 		return s.devices.allow(dev.ID, s.now())
 	case f == nil || f.Reason == "credential_reuse" || f.Status >= 500:
 		return true, 0
@@ -405,38 +544,47 @@ func (s *Service) checkUser(w http.ResponseWriter, r *http.Request, event string
 }
 
 func (s *Service) handleEnroll(event string, p profile) http.HandlerFunc {
-	return s.authenticated(event, func(w http.ResponseWriter, r *http.Request, dev store.Device, serial string) {
-		csr, err := readCSR(w, r, p)
+	return s.authenticated(event, func(w http.ResponseWriter, r *http.Request, a authRequest) {
+		dev := a.dev
+		csr, err := readCSR(a.body, p)
 		if err != nil {
 			s.refuse(w, r, event, err, "device", dev.ID, "username", dev.Username)
 			return
 		}
-		var attResult attest.Result
-		if s.attestation != nil && p.kind == store.KindDevice {
-			// The challenge is fixed when the new key is generated, so
-			// it can only name the credential presented now.
-			leaf := r.TLS.VerifiedChains[0][0]
-			challenge := sha256.Sum256(leaf.Raw)
-			attResult, err = s.verifyAttestation(r, csr.PublicKey, challenge[:])
+		if p.kind == store.KindWifi {
+			certs, err := s.EnrollWifi(r.Context(), dev, a.cred.Serial, csr)
 			if err != nil {
 				s.refuse(w, r, event, err, "device", dev.ID, "username", dev.Username)
 				return
 			}
+			s.log.Info(event, "remote", r.RemoteAddr, "device", dev.ID, "username", dev.Username, "label", dev.Label)
+			s.respond(w, certs)
+			return
 		}
-		var certs []*x509.Certificate
-		if p.kind == store.KindDevice {
-			certs, err = s.ReenrollDevice(r.Context(), dev, serial, csr)
-		} else {
-			certs, err = s.EnrollWifi(r.Context(), dev, serial, csr)
+		newKey, err := s.readNewKey(r, a.message, a.cred.MLDSAKey)
+		if err != nil {
+			s.refuse(w, r, event, err, "device", dev.ID, "username", dev.Username)
+			return
 		}
+		// The challenge is fixed when the new keys are generated, so it
+		// can only name the credential presented now.
+		leaf := r.TLS.VerifiedChains[0][0]
+		challenge := sha256.Sum256(leaf.Raw)
+		attResult, keyResult, err := s.checkDeviceKeys(r, csr, newKey, challenge[:])
+		if err != nil {
+			s.refuse(w, r, event, err, "device", dev.ID, "username", dev.Username)
+			return
+		}
+		certs, err := s.ReenrollDevice(r.Context(), dev, a.cred.Serial, csr, keySPKI(newKey))
 		if err != nil {
 			s.refuse(w, r, event, err, "device", dev.ID, "username", dev.Username)
 			return
 		}
 		attrs := []any{"remote", r.RemoteAddr, "device", dev.ID, "username", dev.Username, "label", dev.Label}
-		if s.attestation != nil && p.kind == store.KindDevice {
+		if s.attestation != nil {
 			attrs = append(attrs, attestationLogAttrs(attResult)...)
 		}
+		attrs = append(attrs, keyLogAttrs(newKey, keyResult)...)
 		s.log.Info(event, attrs...)
 		s.respond(w, certs)
 	})
@@ -444,19 +592,14 @@ func (s *Service) handleEnroll(event string, p profile) http.HandlerFunc {
 
 // handleConfirm takes the serial (hex, colons allowed) of a Wi-Fi
 // certificate the phone has connected with and revokes the older ones.
-func (s *Service) handleConfirm(w http.ResponseWriter, r *http.Request, dev store.Device, _ string) {
+func (s *Service) handleConfirm(w http.ResponseWriter, r *http.Request, a authRequest) {
 	const event = "confirm_wifi"
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxConfirmBody))
-	var tooLarge *http.MaxBytesError
-	if errors.As(err, &tooLarge) {
+	dev := a.dev
+	if len(a.body) > maxConfirmBody {
 		s.refuse(w, r, event, fail(413, "body_too_large", "request too large", nil), "device", dev.ID)
 		return
 	}
-	if err != nil {
-		s.refuse(w, r, event, fail(400, "bad_request", "could not read request", nil), "device", dev.ID)
-		return
-	}
-	serial := strings.TrimSpace(string(body))
+	serial := strings.TrimSpace(string(a.body))
 	if err := s.ConfirmWifi(r.Context(), dev, serial); err != nil {
 		s.refuse(w, r, event, err, "device", dev.ID, "username", dev.Username)
 		return
@@ -628,7 +771,7 @@ func (s *Service) Server() (*http.Server, error) {
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
-		MaxHeaderBytes:    16 << 10,
+		MaxHeaderBytes:    maxHeaderBytes,
 		ErrorLog:          slog.NewLogLogger(s.log.Handler(), slog.LevelWarn),
 	}, nil
 }

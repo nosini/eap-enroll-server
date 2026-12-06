@@ -24,6 +24,7 @@
     "max_patch_age": "2160h",
     "require_strongbox": false
   },
+  "require_ml_dsa_key": true,
   "wifi_profile": {
     "ssid": "Example Net",
     "server_domain": "radius.example.org",
