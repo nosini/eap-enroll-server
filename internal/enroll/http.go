@@ -196,9 +196,15 @@ func (s *Service) readNewKey(r *http.Request, message, current []byte) (*newMLDS
 		}
 		return nil, nil
 	}
-	if len(current) > 0 && bytes.Equal(k.spki, current) {
-		return nil, fail(400, "bad_ml_dsa_key", "invalid ML-DSA key",
-			errors.New("the new ML-DSA key is the current credential's"))
+	if len(current) > 0 {
+		cur, err := parseMLDSAKey(current)
+		if err != nil {
+			return nil, fail(500, "store_error", "internal error", fmt.Errorf("stored ML-DSA key: %w", err))
+		}
+		if k.pub.Equal(cur) {
+			return nil, fail(400, "bad_ml_dsa_key", "invalid ML-DSA key",
+				errors.New("the new ML-DSA key is the current credential's"))
+		}
 	}
 	return k, nil
 }

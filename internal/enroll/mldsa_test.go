@@ -8,12 +8,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/mldsa"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"net/http"
 	"strings"
@@ -500,4 +504,82 @@ func TestBadSignatureNotChargedToDevice(t *testing.T) {
 		cert: d.cert, key: d.key, burst: true}); r.status != 200 {
 		t.Errorf("device after bad signatures: %d %q %s", r.status, r.header.Get("Enroll-Error"), r.body)
 	}
+}
+
+// malleatedKeyChain is keyChain with a trailing NULL inside the leaf's
+// SubjectPublicKeyInfo, which crypto/x509 still parses as the same key.
+func malleatedKeyChain(t testing.TB, k *mldsa.PrivateKey) string {
+	t.Helper()
+	issuer := newRoot(t, "Keystore")
+	leaf := issue(t, issuer, &x509.Certificate{Subject: pkix.Name{CommonName: "Android Keystore Key"}}, k.Public())
+	var outer struct {
+		TBS asn1.RawValue
+		Alg asn1.RawValue
+		Sig asn1.BitString
+	}
+	if _, err := asn1.Unmarshal(leaf.Raw, &outer); err != nil {
+		t.Fatal(err)
+	}
+	var elems [][]byte
+	found := false
+	for rest := outer.TBS.Bytes; len(rest) > 0; {
+		var v asn1.RawValue
+		var err error
+		if rest, err = asn1.Unmarshal(rest, &v); err != nil {
+			t.Fatal(err)
+		}
+		el := v.FullBytes
+		if bytes.Equal(el, leaf.RawSubjectPublicKeyInfo) {
+			el = attTLV(0x30, append(bytes.Clone(v.Bytes), 0x05, 0x00))
+			found = true
+		}
+		elems = append(elems, el)
+	}
+	if !found {
+		t.Fatal("no SubjectPublicKeyInfo in the TBS")
+	}
+	tbs := attTLV(0x30, bytes.Join(elems, nil))
+	h := sha512.Sum384(tbs)
+	sig, err := ecdsa.SignASN1(rand.Reader, issuer.key.(*ecdsa.PrivateKey), h[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	bits, _ := asn1.Marshal(asn1.BitString{Bytes: sig, BitLength: 8 * len(sig)})
+	der := attSequence(tbs, outer.Alg.FullBytes, bits)
+	c, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("malleated certificate doesn't parse: %v", err)
+	}
+	if bytes.Equal(c.RawSubjectPublicKeyInfo, leaf.RawSubjectPublicKeyInfo) || !k.PublicKey().Equal(c.PublicKey) {
+		t.Fatal("malleated certificate doesn't hold the same key in another encoding")
+	}
+	return base64.StdEncoding.EncodeToString(der)
+}
+
+// The same ML-DSA key in another encoding is still the same key: it is
+// stored canonically and can't pass for a new key at renewal.
+func TestMLDSAKeyEncoding(t *testing.T) {
+	e := newMLDSAEnv(t)
+	ec := newKey(t, elliptic.P384())
+	pq := genMLDSAKey(t)
+	r := e.send(signedReq{path: "device/simpleenroll", bearer: e.code("alice", "Phone"), body: csrBody(t, ec, "x"),
+		newKey: pq, newKeyChain: malleatedKeyChain(t, pq)})
+	if r.status != 200 {
+		t.Fatalf("enroll: %d %s", r.status, r.body)
+	}
+	d := device{tlsCert(r.certs, ec), pq}
+	canonical, err := x509.MarshalPKIXPublicKey(pq.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := e.store.Certificate(context.Background(), store.KindDevice, openbao.SerialText(r.certs[0].SerialNumber))
+	if err != nil || !bytes.Equal(c.MLDSAKey, canonical) {
+		t.Errorf("stored key isn't the canonical encoding: %v", err)
+	}
+	wantRefusal(t, "renewal with the current key in another encoding", e.send(signedReq{path: "device/simplereenroll",
+		body: csrBody(t, newKey(t, elliptic.P384()), "x"), cert: d.cert, key: d.key,
+		newKey: pq, newKeyChain: malleatedKeyChain(t, pq)}), 400, "bad_ml_dsa_key")
+	wantRefusal(t, "renewal with the current key, canonical", e.send(signedReq{path: "device/simplereenroll",
+		body: csrBody(t, newKey(t, elliptic.P384()), "x"), cert: d.cert, key: d.key,
+		newKey: pq}), 400, "bad_ml_dsa_key")
 }

@@ -137,7 +137,7 @@ func checkMLDSAKey(pub any) (*mldsa.PublicKey, error) {
 // device/simplereenroll registers for the new credential.
 type newMLDSAKey struct {
 	pub   *mldsa.PublicKey
-	spki  []byte
+	spki  []byte              // canonical DER SubjectPublicKeyInfo
 	chain []*x509.Certificate // the Keystore chain, leaf first
 }
 
@@ -163,7 +163,14 @@ func readNewMLDSAKey(r *http.Request, message []byte) (*newMLDSAKey, error) {
 	if err := verifySignature(r, headerMLDSAKeyProof, pub, message); err != nil {
 		return nil, err
 	}
-	return &newMLDSAKey{pub: pub, spki: chain[0].RawSubjectPublicKeyInfo, chain: chain}, nil
+	// Re-encoded rather than copied from the certificate: crypto/x509
+	// accepts a SubjectPublicKeyInfo with trailing data, so the same key
+	// could come in different encodings.
+	spki, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return nil, err
+	}
+	return &newMLDSAKey{pub: pub, spki: spki, chain: chain}, nil
 }
 
 // certificateChain parses a header of standard base64 of concatenated DER
