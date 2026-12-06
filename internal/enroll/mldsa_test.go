@@ -443,8 +443,10 @@ func TestHeaderLimit(t *testing.T) {
 func TestBodyReadAfterCredential(t *testing.T) {
 	e := newMLDSAEnv(t)
 	big := bytes.Repeat([]byte("A"), maxBody+1)
+	// Through the handler: over TLS, the server answers without reading
+	// the body and the client may get a reset while still sending it.
 	wantRefusal(t, "large body without client certificate",
-		e.send(signedReq{path: "wifi/simpleenroll", body: big}), 401, "no_client_cert")
+		e.postDirect("192.0.2.1:1234", "wifi/simpleenroll", "", big), 401, "no_client_cert")
 
 	d := e.enrollMLDSA("alice")
 	newEC := newKey(t, elliptic.P384())
