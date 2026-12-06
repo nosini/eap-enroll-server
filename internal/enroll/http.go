@@ -519,18 +519,20 @@ func (s *Service) readSignedRequest(w http.ResponseWriter, r *http.Request, cred
 // address, so a shared address can't lock out a phone that has one or
 // hide what happened to it:
 //   - credential_superseded is the device's credential, replaced while
-//     the connection was open; it is charged to the device, and so are
-//     bad_signature and ml_dsa_key_required, which come with a valid
-//     credential of the device.
+//     the connection was open; it is charged to the device, and so is
+//     ml_dsa_key_required, the state of the device's own credential.
+//   - bad_signature is charged to the client address: whoever sends it
+//     may hold the EC key without the ML-DSA key, and mustn't use up the
+//     device's own requests. Valid requests never take from the
+//     address's bucket, so this doesn't limit a phone behind a shared
+//     address.
 //   - credential_reuse has already disabled the device, and a server
 //     error isn't the client's doing; both are answered as they are.
 func (s *Service) authFailureAllowed(r *http.Request, dev store.Device, err error) (bool, time.Duration) {
 	var f *Failure
 	errors.As(err, &f)
 	switch {
-	case f != nil && (f.Reason == "credential_superseded" || f.Reason == "bad_signature" ||
-		f.Reason == "ml_dsa_key_required"):
-		// A valid client certificate of this device.
+	case f != nil && (f.Reason == "credential_superseded" || f.Reason == "ml_dsa_key_required"):
 		return s.devices.allow(dev.ID, s.now())
 	case f == nil || f.Reason == "credential_reuse" || f.Status >= 500:
 		return true, 0

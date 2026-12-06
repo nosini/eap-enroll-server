@@ -331,7 +331,8 @@ Checks:
   before its first use supersedes older ones. So a forged EC key with
   no ML-DSA key can't disable a device or retire the owner's
   credential. A bad signature is 401 `bad_signature`, charged to the
-  device's rate limit and logged as a warning; it doesn't disable the
+  client address's rate limit (not the device's, which someone with
+  only the EC key could otherwise use up) and logged as a warning; it doesn't disable the
   device, since it may also be an app bug.
 - `require_ml_dsa_key` refuses credentials without a key (403
   `ml_dsa_key_required`, at once, also for devices enrolled before; they

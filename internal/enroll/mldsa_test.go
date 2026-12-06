@@ -81,11 +81,15 @@ type signedReq struct {
 	sign func(message []byte) []byte
 	// headers, if set, changes the headers just before sending.
 	headers func(h http.Header)
+	// burst sends without advancing the clock, so rate limits fill up.
+	burst bool
 }
 
 func (e *env) send(q signedReq) result {
 	e.t.Helper()
-	e.advance(time.Duration(float64(time.Second) / postRate))
+	if !q.burst {
+		e.advance(time.Duration(float64(time.Second) / postRate))
+	}
 	if q.method == "" {
 		q.method = http.MethodPost
 	}
@@ -477,5 +481,23 @@ func TestMLDSAProfileAndConfirm(t *testing.T) {
 		401, "bad_signature")
 	if r := e.send(signedReq{path: "wifi/confirm", body: serial, cert: d.cert, key: d.key}); r.status != 204 {
 		t.Errorf("signed confirm: %d %s", r.status, r.body)
+	}
+}
+
+// Bad signatures, which someone holding only the EC key can send, don't
+// use up the device's own rate limit.
+func TestBadSignatureNotChargedToDevice(t *testing.T) {
+	e := newMLDSAEnv(t)
+	d := e.enrollMLDSA("alice")
+	for range 2 * deviceBurst {
+		r := e.send(signedReq{path: "wifi/simpleenroll", body: csrBody(t, newKey(t, elliptic.P384()), "x"),
+			cert: d.cert, key: genMLDSAKey(t), burst: true})
+		if r.status != 401 && r.status != 429 {
+			t.Fatalf("bad signature: %d %s", r.status, r.body)
+		}
+	}
+	if r := e.send(signedReq{path: "wifi/simpleenroll", body: csrBody(t, newKey(t, elliptic.P384()), "x"),
+		cert: d.cert, key: d.key, burst: true}); r.status != 200 {
+		t.Errorf("device after bad signatures: %d %q %s", r.status, r.header.Get("Enroll-Error"), r.body)
 	}
 }
