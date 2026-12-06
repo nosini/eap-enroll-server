@@ -436,6 +436,9 @@ var strongSignature = map[x509.SignatureAlgorithm]bool{
 	x509.ECDSAWithSHA384:  true,
 	x509.ECDSAWithSHA512:  true,
 	x509.PureEd25519:      true,
+	// KeyMint v5 attestation keys (ATTEST_KEY) may be ML-DSA-65 or -87.
+	x509.MLDSA65: true,
+	x509.MLDSA87: true,
 }
 
 // pinnedRoot returns the first pinned root that matches and is valid at

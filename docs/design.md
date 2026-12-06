@@ -194,7 +194,8 @@ are required with it:
   a root key Google has since reissued (the RSA root), so only the
   pinned root's own validity counts. A chain without such a certificate
   must end in one signed by a pinned root. Each certificate is signed by
-  the next, with SHA-256 or stronger (RSA, RSA-PSS, ECDSA) or Ed25519;
+  the next, with SHA-256 or stronger (RSA, RSA-PSS, ECDSA), Ed25519 or ML-DSA-65/87
+  (KeyMint v5 attestation keys);
   SHA-1 and older are refused. Attestation chains often lack CA flags,
   so basic constraints and key usage are not required, but where a
   certificate above the leaf's issuer has them, they must allow it to

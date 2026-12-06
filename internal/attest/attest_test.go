@@ -9,6 +9,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -922,5 +923,50 @@ func TestParseAuthorizationListEncoding(t *testing.T) {
 	}
 	if fields, err := parseAuthorizationList(raw); err != nil || len(fields) != 1 {
 		t.Errorf("good list: %v %v", fields, err)
+	}
+}
+
+// A chain whose leaf is signed by an ML-DSA attestation key, which KeyMint
+// v5 allows, verifies.
+func TestVerifyMLDSASignedLeaf(t *testing.T) {
+	challenge := sha256.Sum256([]byte("one-time code"))
+	for _, params := range []mldsa.Parameters{mldsa.MLDSA65(), mldsa.MLDSA87()} {
+		t.Run(params.String(), func(t *testing.T) {
+			f := newFixture(t, goodDescription(challenge[:]))
+			attKey, err := mldsa.GenerateKey(params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tmpl := &x509.Certificate{
+				SerialNumber: testSerial(t), Subject: pkix.Name{CommonName: "Attestation Key"},
+				NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+				BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature,
+			}
+			der, err := x509.CreateCertificate(rand.Reader, tmpl, f.inter.cert, attKey.Public(), f.inter.key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			attCert, err := x509.ParseCertificate(der)
+			if err != nil {
+				t.Fatal(err)
+			}
+			leafTmpl := &x509.Certificate{
+				SerialNumber: testSerial(t), Subject: pkix.Name{CommonName: "Android key attestation"},
+				NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+				ExtraExtensions: []pkix.Extension{{Id: oidKeyDescription, Value: goodDescription(challenge[:]).encode()}},
+			}
+			der, err = x509.CreateCertificate(rand.Reader, leafTmpl, attCert, f.key.Public(), attKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			leaf, err := x509.ParseCertificate(der)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chain := []*x509.Certificate{leaf, attCert, f.inter.cert, f.root.cert}
+			if _, err := Verify(chain, f.key.Public(), challenge[:], f.policy, nil, time.Now()); err != nil {
+				t.Errorf("%v-signed leaf: %v", params, err)
+			}
+		})
 	}
 }
