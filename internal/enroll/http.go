@@ -241,6 +241,10 @@ func (s *Service) checkDeviceKeys(r *http.Request, csr *x509.CertificateRequest,
 		return res, nil, fail(403, "attestation_refused", "key attestation refused",
 			errors.New("the device key and the ML-DSA key attestations name different roots of trust"))
 	}
+	if !bytes.Equal(kres.ApplicationID, res.ApplicationID) {
+		return res, nil, fail(403, "attestation_refused", "key attestation refused",
+			errors.New("the device key and the ML-DSA key attestations name different apps"))
+	}
 	if ec, ok := csr.PublicKey.(*ecdsa.PublicKey); ok && ec.Curve == elliptic.P256() &&
 		(res.SecurityLevel != "StrongBox" || res.KeyMintSecurityLevel != "StrongBox") {
 		return res, nil, fail(400, "bad_csr", "a P-256 device key must be in StrongBox; use P-384", nil)

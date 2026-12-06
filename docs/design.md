@@ -345,10 +345,11 @@ Checks:
 - With `key_attestation`, the ML-DSA key's chain is verified like the EC
   key's, with the same challenge and policy except `require_strongbox`
   (StrongBox has no ML-DSA). Both attestations must name the same
-  verified-boot key, boot state and lock state. This doesn't prove the
-  two keys are on the same phone (attestations carry no device
-  identity), only that the same app on a phone in the same state made
-  both for this code or credential.
+  verified-boot key, boot state and lock state, and the same
+  attestation application ID (packages, versions and signing
+  certificate digests). This doesn't prove the two keys are on the same
+  phone (attestations carry no device identity), only that the same app
+  on a phone in the same state made both for this code or credential.
 - None of the ML-DSA checks uses up a one-time code: they run before it
   is used, like the attestation.
 

@@ -126,6 +126,21 @@ func attKeyDescriptionFor(challenge []byte, appPackage string) []byte {
 // security level (both; 1 TEE, 2 StrongBox), verified-boot key and boot
 // state (0 Verified, 1 SelfSigned).
 func attKeyDescriptionWith(challenge []byte, appPackage string, level int, bootKey []byte, bootState int) []byte {
+	return attKeyDescriptionApp(challenge, attAppID(appPackage, 1), level, bootKey, bootState)
+}
+
+// attAppID is an AttestationApplicationId naming one package version,
+// signed with the test app's certificate.
+func attAppID(appPackage string, version int) []byte {
+	return attSequence(
+		attSet(attSequence(attOctets([]byte(appPackage)), attInteger(version))),
+		attSet(attOctets(testAppDigest)),
+	)
+}
+
+// attKeyDescriptionApp is attKeyDescriptionWith with a given
+// AttestationApplicationId.
+func attKeyDescriptionApp(challenge, appID []byte, level int, bootKey []byte, bootState int) []byte {
 	rootOfTrust := attSequence(attOctets(bootKey), attBoolean(true), attEnumerated(bootState))
 	now := time.Now().UTC()
 	patchMonth := now.Year()*100 + int(now.Month())
@@ -137,10 +152,6 @@ func attKeyDescriptionWith(challenge []byte, appPackage string, level int, bootK
 		attField{706, attInteger(patchMonth)},
 		attField{718, attInteger(patchMonth*100 + 1)},
 		attField{719, attInteger(patchMonth*100 + 1)},
-	)
-	appID := attSequence(
-		attSet(attSequence(attOctets([]byte(appPackage)), attInteger(1))),
-		attSet(attOctets(testAppDigest)),
 	)
 	software := attAuthorizationList(attField{709, attOctets(appID)})
 	return attSequence(

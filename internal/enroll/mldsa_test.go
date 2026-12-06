@@ -413,6 +413,12 @@ func TestMLDSAAttestation(t *testing.T) {
 	if !strings.Contains(e.logs.String(), "different roots of trust") {
 		t.Error("root of trust mismatch not the logged reason")
 	}
+	wantRefusal(t, "ML-DSA key from another app version", enroll(elliptic.P384(), 1, func(challenge []byte) []byte {
+		return attKeyDescriptionApp(challenge, attAppID(testAppPackage, 2), 1, testBootKey, 1)
+	}, nil), 403, "attestation_refused")
+	if !strings.Contains(e.logs.String(), "different apps") {
+		t.Error("app ID mismatch not the logged reason")
+	}
 	wantRefusal(t, "ML-DSA key with another challenge", enroll(elliptic.P384(), 1, func([]byte) []byte {
 		wrong := sha256.Sum256([]byte("wrong"))
 		return attKeyDescription(wrong[:])

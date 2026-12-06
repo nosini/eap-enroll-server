@@ -96,6 +96,10 @@ type Result struct {
 	OSPatchLevel     int
 	VendorPatchLevel int
 	BootPatchLevel   int
+	// ApplicationID is the DER AttestationApplicationId (packages and
+	// signing certificate digests) when the policy checks the app, so
+	// two attestations can be compared.
+	ApplicationID []byte
 }
 
 // keyDescription is the DER structure in the leaf's key description
@@ -121,6 +125,7 @@ type rootOfTrust struct {
 type applicationID struct {
 	Packages []string
 	Digests  [][]byte
+	DER      []byte // AttestationApplicationId, as attested
 }
 
 // Verify checks a chain (leaf first), the CSR key and the attestation
@@ -390,6 +395,7 @@ func Verify(chain []*x509.Certificate, pub crypto.PublicKey, challenge []byte, p
 		if !matched {
 			return res, errors.New("attestation application ID has no pinned signing certificate digest")
 		}
+		res.ApplicationID = app.DER
 	}
 	return res, nil
 }
@@ -605,7 +611,7 @@ func attestationApplicationID(software, hardware map[int]asn1.RawValue) (applica
 		raw.SignatureDigests.Class != asn1.ClassUniversal || raw.SignatureDigests.Tag != asn1.TagSet || !raw.SignatureDigests.IsCompound {
 		return applicationID{}, errors.New("package information or signature digests are not SETs")
 	}
-	var app applicationID
+	app := applicationID{DER: der}
 	b := raw.PackageInfos.Bytes
 	for len(b) > 0 {
 		var info struct {
