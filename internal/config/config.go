@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -102,11 +103,19 @@ type Config struct {
 	// KeyAttestation is optional; without it device credentials don't
 	// need hardware key attestation.
 	KeyAttestation *KeyAttestation `json:"key_attestation"`
+	// WifiKeyCurves are the curves accepted for Wi-Fi keys (default
+	// P-384), from WifiKeyCurveNames. Phones pick the strongest they can
+	// make; the RADIUS role must sign all of them.
+	WifiKeyCurves []string `json:"wifi_key_curves"`
 	// RequireMLDSAKey refuses device credentials without an ML-DSA key,
 	// and enrollments and renewals that don't register one. Without it,
 	// credentials that have an ML-DSA key still need it on every request.
 	RequireMLDSAKey bool `json:"require_ml_dsa_key"`
 }
+
+// WifiKeyCurveNames are the curves wifi_key_curves may name, strongest
+// first. P-256 is too weak for a Wi-Fi key.
+var WifiKeyCurveNames = []string{"P-521", "P-384"}
 
 // hostname matches a DNS name (letters, digits, hyphens, dots).
 var hostname = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
@@ -181,6 +190,9 @@ func Load(path string) (*Config, error) {
 func (c *Config) defaults() {
 	if c.CodeTTL.Text == "" {
 		c.CodeTTL = Duration{D: 15 * time.Minute, Text: "15m"}
+	}
+	if c.WifiKeyCurves == nil {
+		c.WifiKeyCurves = []string{"P-384"}
 	}
 	o := &c.OpenBao
 	set := func(p *string, v string) {
@@ -257,6 +269,16 @@ func (c *Config) validate() error {
 	} {
 		if !pathSegment.MatchString(v) {
 			errs = append(errs, fmt.Errorf("openbao.%s %q is not a valid path", name, v))
+		}
+	}
+	if len(c.WifiKeyCurves) == 0 {
+		errs = append(errs, errors.New("wifi_key_curves must name at least one curve"))
+	}
+	for i, name := range c.WifiKeyCurves {
+		if !slices.Contains(WifiKeyCurveNames, name) {
+			errs = append(errs, fmt.Errorf("wifi_key_curves[%d] %q is not one of %s", i, name, strings.Join(WifiKeyCurveNames, ", ")))
+		} else if slices.Index(c.WifiKeyCurves, name) != i {
+			errs = append(errs, fmt.Errorf("wifi_key_curves[%d] %q is listed twice", i, name))
 		}
 	}
 	if p := c.WifiProfile; p != nil {

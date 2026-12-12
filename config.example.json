@@ -25,6 +25,7 @@
     "require_strongbox": false
   },
   "require_ml_dsa_key": true,
+  "wifi_key_curves": ["P-384"],
   "wifi_profile": {
     "ssid": "Example Net",
     "server_domain": "radius.example.org",

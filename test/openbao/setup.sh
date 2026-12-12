@@ -36,7 +36,7 @@ intermediate pki-enroll "Test Enrollment CA" enroll
 
 # eap-client exactly as issue-eap-client-cert writes it.
 bao write pki-radius/roles/eap-client - <<'EOF' >/dev/null
-{"issuer_ref": "eap", "key_type": "ec", "key_bits": 384, "ttl": "17520h", "max_ttl": "17520h",
+{"issuer_ref": "eap", "key_type": "ec", "key_bits": 521, "ttl": "17520h", "max_ttl": "17520h",
  "allowed_domains": ["alice", "carol"], "allow_bare_domains": true, "allow_subdomains": false,
  "allow_glob_domains": false, "allow_any_name": false, "enforce_hostnames": false,
  "allow_localhost": false, "allow_wildcard_certificates": false, "allow_ip_sans": false,
@@ -100,6 +100,7 @@ cat >state/config.json <<EOF
   "device_cacerts_file": "$D/pki/device-cacerts.pem",
   "database": "$D/state/enroll.db",
   "wifi_ttl": "1440h",
+  "wifi_key_curves": ["P-521"],
   "device_ttl": "8760h",
   "wifi_profile": {
     "ssid": "Test Net",

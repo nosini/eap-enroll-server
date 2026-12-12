@@ -27,7 +27,9 @@ issues from. The role must:
   `ext_key_usage` and `ext_key_usage_oids`, and no `CertSign` or
   `CRLSign` in `key_usage`): the service refuses certificates with any
   other purpose;
-- use `key_type=ec`, `key_bits=384`;
+- use `key_type=ec` and the `key_bits` of the service's
+  `wifi_key_curves`: `384` or `521` for a single curve, `0` (any size)
+  for both; the service refuses curves outside the list itself;
 - store certificates (`no_store=false`), otherwise revoking by serial
   fails;
 - have a `max_ttl` at least as long as the service's `wifi_ttl`.

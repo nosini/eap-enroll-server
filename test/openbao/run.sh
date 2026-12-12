@@ -64,7 +64,7 @@ field dev -ext extendedKeyUsage | grep -q 'TLS Web Client Authentication' && ! f
 check "code reuse" 401 "$(est reuse device/simpleenroll -H "Authorization: Bearer $CODE" --data-binary @"$W/dev.csr")"
 
 # Wi-Fi certificate.
-csr wifi secp384r1
+csr wifi secp521r1
 check "wifi/simpleenroll" 200 "$(est wifi wifi/simpleenroll --cert "$W/dev.pem" --key "$W/dev.key" --data-binary @"$W/wifi.csr")"
 certs wifi
 check "wifi cert CN" "subject=CN=alice" "$(field wifi -subject -nameopt RFC2253)"
@@ -75,6 +75,8 @@ case $DAYS in 59|60) ok "wifi lifetime $DAYS days";; *) bad "wifi lifetime $DAYS
 check "wifi needs a client cert" 401 "$(est nocert wifi/simpleenroll --data-binary @"$W/wifi.csr")"
 csr wifi256 prime256v1
 check "wifi P-256 refused" 400 "$(est wifi256 wifi/simpleenroll --cert "$W/dev.pem" --key "$W/dev.key" --data-binary @"$W/wifi256.csr")"
+csr wifi384 secp384r1
+check "wifi P-384 refused (wifi_key_curves P-521)" 400 "$(est wifi384 wifi/simpleenroll --cert "$W/dev.pem" --key "$W/dev.key" --data-binary @"$W/wifi384.csr")"
 # A Wi-Fi certificate isn't a device credential (same root, other intermediate).
 check "wifi cert as client cert" 000 "$(est wificlient wifi/simpleenroll --cert "$W/wifi.pem" --key "$W/wifi.key" --data-binary @"$W/wifi.csr")"
 
@@ -86,7 +88,7 @@ field dev2 -ext subjectAltName | grep -q "urn:uuid:$DEVID" && ok "renewed creden
 
 # Profile, with the new credential; that retires the old one.
 check "wifi/profile" 200 "$(est profile wifi/profile -X GET --cert "$W/dev2.pem" --key "$W/dev2.key")"
-python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); sys.exit(p["ssid"] != "Test Net" or p["server_domain"] != "radius.example.org")' "$W/profile.out" \
+python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); sys.exit(p["ssid"] != "Test Net" or p["server_domain"] != "radius.example.org" or p["wifi_key_curves"] != ["P-521"])' "$W/profile.out" \
   && ok "profile content" || bad "profile $(cat "$W/profile.out")"
 
 # A second Wi-Fi certificate; confirming it revokes the first.

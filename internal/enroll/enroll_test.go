@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -890,10 +891,67 @@ func TestWifiProfile(t *testing.T) {
 	if code != 200 || json.Unmarshal([]byte(body), &p) != nil {
 		t.Fatalf("profile: %d %s", code, body)
 	}
-	if p.SSID != "Home Net" || p.ServerDomain != "radius.example.org" || len(p.ServerCACertificates) != 1 {
+	if p.SSID != "Home Net" || p.ServerDomain != "radius.example.org" || len(p.ServerCACertificates) != 1 ||
+		!slices.Equal(p.WifiKeyCurves, []string{"P-384"}) {
 		t.Errorf("profile %+v", p)
 	}
 	if c, err := x509.ParseCertificate(p.ServerCACertificates[0]); err != nil || c.Subject.CommonName != "Test Root" {
 		t.Errorf("profile CA: %v", err)
+	}
+}
+
+func TestWifiKeyCurves(t *testing.T) {
+	wifi := func(curves []string) (*env, *http.Client) {
+		e := newEnvWith(t, func(cfg map[string]any, dir string) {
+			if curves != nil {
+				cfg["wifi_key_curves"] = curves
+			}
+			cfg["wifi_profile"] = map[string]any{
+				"ssid": "Home Net", "server_domain": "radius.example.org",
+				"server_ca_file": writeFile(t, dir, "radius-ca.pem", pemCert(newRoot(t, "RADIUS CA").cert)),
+			}
+		})
+		devTLS, _ := e.enrollDevice("alice")
+		return e, e.client(devTLS)
+	}
+	enroll := func(e *env, c *http.Client, curve elliptic.Curve) result {
+		return e.post(c, "wifi/simpleenroll", "", csrBody(t, newKey(t, curve), "x"))
+	}
+	profileCurves := func(e *env, c *http.Client) []string {
+		req, _ := http.NewRequest(http.MethodGet, e.srv.URL+estPrefix+"wifi/profile", nil)
+		r := e.do(c, req)
+		var p wifiProfile
+		if r.status != 200 || json.Unmarshal([]byte(r.body), &p) != nil {
+			t.Fatalf("profile: %d %s", r.status, r.body)
+		}
+		return p.WifiKeyCurves
+	}
+
+	// Default: P-384 only.
+	e, c := wifi(nil)
+	if r := enroll(e, c, elliptic.P384()); r.status != 200 {
+		t.Errorf("default, P-384: %d %s", r.status, r.body)
+	}
+	wantRefusal(t, "default, P-521", enroll(e, c, elliptic.P521()), 400, "bad_csr")
+
+	e, c = wifi([]string{"P-521"})
+	if r := enroll(e, c, elliptic.P521()); r.status != 200 {
+		t.Errorf("P-521 only, P-521: %d %s", r.status, r.body)
+	}
+	wantRefusal(t, "P-521 only, P-384", enroll(e, c, elliptic.P384()), 400, "bad_csr")
+	wantRefusal(t, "P-521 only, P-256", enroll(e, c, elliptic.P256()), 400, "bad_csr")
+	if got := profileCurves(e, c); !slices.Equal(got, []string{"P-521"}) {
+		t.Errorf("P-521 only, profile curves %v", got)
+	}
+
+	// Both, listed weakest first: the profile names the strongest first.
+	e, c = wifi([]string{"P-384", "P-521"})
+	for _, curve := range []elliptic.Curve{elliptic.P384(), elliptic.P521()} {
+		if r := enroll(e, c, curve); r.status != 200 {
+			t.Errorf("both, %s: %d %s", curve.Params().Name, r.status, r.body)
+		}
+	}
+	if got := profileCurves(e, c); !slices.Equal(got, []string{"P-521", "P-384"}) {
+		t.Errorf("both, profile curves %v", got)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -51,6 +52,22 @@ func TestLoad(t *testing.T) {
 	if c.WifiTTL.Text != "2160h" || c.CodeTTL.Text != "15m" || c.OpenBao.WifiMount != "pki-radius" ||
 		c.OpenBao.DeviceRole != "device" || c.OpenBao.UserGroupsPath != "apps/freeradius/user-groups" {
 		t.Errorf("defaults: %+v", c)
+	}
+}
+
+func TestWifiKeyCurves(t *testing.T) {
+	dir, v := valid(t)
+	c, err := Load(write(t, dir, v))
+	if err != nil || !slices.Equal(c.WifiKeyCurves, []string{"P-384"}) {
+		t.Fatalf("default wifi_key_curves %v, %v", c.WifiKeyCurves, err)
+	}
+	for _, curves := range [][]string{{"P-521"}, {"P-384", "P-521"}, {"P-521", "P-384"}} {
+		dir, v := valid(t)
+		v["wifi_key_curves"] = curves
+		c, err := Load(write(t, dir, v))
+		if err != nil || !slices.Equal(c.WifiKeyCurves, curves) {
+			t.Errorf("wifi_key_curves %v: %v, %v", curves, c, err)
+		}
 	}
 }
 
@@ -171,7 +188,11 @@ func TestLoadErrors(t *testing.T) {
 		"openbao fragment": func(v map[string]any) {
 			v["openbao"].(map[string]any)["address"] = "https://openbao.example.org:8200#frag"
 		},
-		"no openbao ca": func(v map[string]any) { delete(v["openbao"].(map[string]any), "ca_file") },
+		"no openbao ca":      func(v map[string]any) { delete(v["openbao"].(map[string]any), "ca_file") },
+		"no wifi key curves": func(v map[string]any) { v["wifi_key_curves"] = []string{} },
+		"wifi key P-256":     func(v map[string]any) { v["wifi_key_curves"] = []string{"P-256"} },
+		"wifi key lowercase": func(v map[string]any) { v["wifi_key_curves"] = []string{"p-521"} },
+		"wifi key twice":     func(v map[string]any) { v["wifi_key_curves"] = []string{"P-521", "P-521"} },
 	} {
 		dir, v := valid(t)
 		change(v)

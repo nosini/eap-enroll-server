@@ -195,8 +195,23 @@ func (s *Service) wifiProfile() profile {
 	return profile{
 		kind: store.KindWifi, mount: o.WifiMount, role: o.WifiRole,
 		ttl: s.cfg.WifiTTL.Text, ttlD: s.cfg.WifiTTL.D,
-		curves: []elliptic.Curve{elliptic.P384()}, issuers: s.wifiIssuers,
+		curves: wifiKeyCurves(s.cfg.WifiKeyCurves), issuers: s.wifiIssuers,
 	}
+}
+
+// wifiKeyCurves maps wifi_key_curves (checked when the configuration is
+// loaded) to curves.
+func wifiKeyCurves(names []string) []elliptic.Curve {
+	curves := make([]elliptic.Curve, 0, len(names))
+	for _, name := range names {
+		switch name {
+		case "P-384":
+			curves = append(curves, elliptic.P384())
+		case "P-521":
+			curves = append(curves, elliptic.P521())
+		}
+	}
+	return curves
 }
 
 func (s *Service) deviceProfile() profile {

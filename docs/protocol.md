@@ -84,7 +84,8 @@ credential instead.
   CSR. Line breaks are allowed; `Content-Transfer-Encoding` is ignored.
   At most 16 KiB.
 - The CSR must be signed by its key (proof of possession).
-- Keys: EC P-384 for `wifi`. For `device`: EC P-384, or EC P-256 only
+- Keys: for `wifi`, EC on a curve the service lists in `wifi/profile`'s
+  `wifi_key_curves` (P-384 if it doesn't send the field). For `device`: EC P-384, or EC P-256 only
   when it comes with an ML-DSA key and, if the service requires key
   attestation, is attested in StrongBox (StrongBox usually only has
   P-256; a TEE key should be P-384). A service that doesn't require
@@ -348,7 +349,8 @@ settings. `404` if the service has no profile configured.
 {
   "ssid": "Example Net",
   "server_domain": "radius.example.org",
-  "server_ca_certificates": ["<base64 DER>"]
+  "server_ca_certificates": ["<base64 DER>"],
+  "wifi_key_curves": ["P-521", "P-384"]
 }
 ```
 
@@ -358,6 +360,14 @@ settings. `404` if the service has no profile configured.
 - `server_ca_certificates`: the CA certificates that issued the RADIUS
   server's certificate, for `setCaCertificates()`. These aren't the
   `wifi/cacerts` certificates, which issued the client certificates.
+- `wifi_key_curves`: the curves `wifi/simpleenroll` accepts for the Wi-Fi
+  key, strongest first: `P-521`, `P-384` or both. The phone makes its key
+  on the first one it can and fails with a clear error if it can't make
+  any of them. A client that gets no such field (an older service) uses
+  P-384. A P-521 key works only over TLS 1.3: in TLS 1.2 the RADIUS
+  server checks the client key's curve against the client's supported
+  groups, and Android offers no P-521 group. So a phone with a P-521 key
+  sets the network's minimum TLS version to 1.3.
 
 ## Device credential renewal
 
