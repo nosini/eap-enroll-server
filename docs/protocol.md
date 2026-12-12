@@ -85,11 +85,11 @@ credential instead.
   At most 16 KiB.
 - The CSR must be signed by its key (proof of possession).
 - Keys: for `wifi`, EC on a curve the service lists in `wifi/profile`'s
-  `wifi_key_curves` (P-384 if it doesn't send the field). For `device`: EC P-384, or EC P-256 only
-  when it comes with an ML-DSA key and, if the service requires key
-  attestation, is attested in StrongBox (StrongBox usually only has
-  P-256; a TEE key should be P-384). A service that doesn't require
-  ML-DSA keys still accepts P-256 without one.
+  `wifi_key_curves` (P-384 if it doesn't send the field). For `device`:
+  EC P-384, or EC P-256 only when it comes with an ML-DSA key and, if the
+  service requires key attestation, is attested in StrongBox (StrongBox
+  usually only has P-256; a TEE key should be P-384). A service that
+  doesn't require ML-DSA keys still accepts P-256 without one.
 - The service ignores the CSR's subject and extensions. It sets the
   subject to `CN=<username>` itself; device credentials also get the URI
   SAN `urn:uuid:<device ID>`.

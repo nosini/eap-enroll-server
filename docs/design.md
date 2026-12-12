@@ -136,9 +136,10 @@ Before anything is signed:
 
 - The CSR parses, its signature verifies with its own key, and the key
   is ECDSA on an allowed curve (Wi-Fi: `wifi_key_curves`, P-384 by
-  default, which the RADIUS role must sign; device: P-256 or P-384). A P-256 device key that comes with
-  an ML-DSA key must, with `key_attestation`, be attested in StrongBox
-  at both security levels; a TEE key has no reason to be P-256.
+  default, which the RADIUS role must sign; device: P-256 or P-384). A
+  P-256 device key that comes with an ML-DSA key must, with
+  `key_attestation`, be attested in StrongBox at both security levels; a
+  TEE key has no reason to be P-256.
 - A CSR is checked before a code is consumed, so a broken client doesn't
   burn codes.
 
