@@ -58,8 +58,11 @@ func TestLoad(t *testing.T) {
 func TestWifiKeyCurves(t *testing.T) {
 	dir, v := valid(t)
 	c, err := Load(write(t, dir, v))
-	if err != nil || !slices.Equal(c.WifiKeyCurves, []string{"P-384"}) {
-		t.Fatalf("default wifi_key_curves %v, %v", c.WifiKeyCurves, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(c.WifiKeyCurves, []string{"P-384"}) {
+		t.Fatalf("default wifi_key_curves %v", c.WifiKeyCurves)
 	}
 	for _, curves := range [][]string{{"P-521"}, {"P-384", "P-521"}, {"P-521", "P-384"}} {
 		dir, v := valid(t)

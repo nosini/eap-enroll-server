@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nosini/eap-enroll-server/internal/config"
 	"github.com/nosini/eap-enroll-server/internal/openbao"
 	"github.com/nosini/eap-enroll-server/internal/store"
 )
@@ -897,6 +898,17 @@ func TestWifiProfile(t *testing.T) {
 	}
 	if c, err := x509.ParseCertificate(p.ServerCACertificates[0]); err != nil || c.Subject.CommonName != "Test Root" {
 		t.Errorf("profile CA: %v", err)
+	}
+}
+
+// Every name the configuration accepts must map to a curve, or wifi/profile
+// would offer a curve that wifi/simpleenroll refuses.
+func TestWifiKeyCurveNamesResolve(t *testing.T) {
+	for _, name := range config.WifiKeyCurveNames {
+		curves := wifiKeyCurves([]string{name})
+		if len(curves) != 1 || curves[0].Params().Name != name {
+			t.Errorf("wifi_key_curves name %q maps to %v", name, curves)
+		}
 	}
 }
 
