@@ -5,13 +5,19 @@
 package openbao
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -116,5 +122,51 @@ func TestParsePEMCertificates(t *testing.T) {
 	certs, _ := parsePEMCertificates(cert + "garbage")
 	if got := serialFromAnswer("", certs); got != "1234" {
 		t.Errorf("serial from a partly parsed answer: %q", got)
+	}
+}
+
+// The client sends the AppRole secret ID to OpenBao, so its TLS must be
+// 1.3 with hybrid post-quantum key exchange first, never P-256 or plain
+// X25519.
+func TestTLSConfig(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv)
+	tr, ok := c.http.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport is %T, want *http.Transport", c.http.Transport)
+	}
+	tlsCfg := tr.TLSClientConfig
+	if tlsCfg == nil {
+		t.Fatal("no TLS client config")
+	}
+	if tlsCfg.MinVersion != tls.VersionTLS13 {
+		t.Errorf("MinVersion is %04x (%v), want TLS 1.3 (772)", tlsCfg.MinVersion, tlsCfg.MinVersion)
+	}
+	want := []tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024, tls.CurveP384, tls.CurveP521}
+	if !slices.Equal(tlsCfg.CurvePreferences, want) {
+		t.Errorf("CurvePreferences is %v, want %v", tlsCfg.CurvePreferences, want)
+	}
+	for _, id := range tlsCfg.CurvePreferences {
+		if id == tls.CurveP256 || id == tls.X25519 {
+			t.Errorf("CurvePreferences offers the forbidden %v", id)
+		}
+	}
+}
+
+// A server that only speaks TLS 1.2 is refused by the handshake.
+func TestTLS12OnlyServerRefused(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = &tls.Config{MaxVersion: tls.VersionTLS12}
+	srv.StartTLS()
+	defer srv.Close()
+	c := newTestClient(t, srv)
+	_, err := c.EnabledUser(context.Background(), "alice")
+	if err == nil || !strings.Contains(err.Error(), "protocol version not supported") {
+		t.Errorf("TLS 1.2-only server: error %v, want a protocol version refusal", err)
 	}
 }

@@ -695,3 +695,58 @@ func TestMLDSARequireStrongBox(t *testing.T) {
 	}
 	wantRefusal(t, "TEE P-384 + TEE ML-DSA", enroll(elliptic.P384(), 1), 403, "attestation_refused")
 }
+
+// An ML-DSA key any certificate has had is refused before OpenBao signs,
+// for a first enrollment (without using up the code) and for a renewal
+// back to an older key.
+func TestMLDSAKeyReuseRefusedBeforeSigning(t *testing.T) {
+	e := newMLDSAEnv(t)
+	d := e.enrollMLDSA("alice")
+	signed := func() int {
+		e.bao.mu.Lock()
+		defer e.bao.mu.Unlock()
+		return len(e.bao.issued)
+	}
+
+	before := signed()
+	code := e.code("carol", "Phone")
+	wantRefusal(t, "enrollment with another device's ML-DSA key", e.send(signedReq{path: "device/simpleenroll",
+		bearer: code, body: csrBody(t, newKey(t, elliptic.P384()), "x"), newKey: d.key}), 400, "bad_ml_dsa_key")
+	if n := signed(); n != before {
+		t.Errorf("OpenBao signed %d certificates for a reused key", n-before)
+	}
+	if r := e.send(signedReq{path: "device/simpleenroll", bearer: code,
+		body: csrBody(t, newKey(t, elliptic.P384()), "x"), newKey: genMLDSAKey(t)}); r.status != 200 {
+		t.Fatalf("code after a refused reused key: %d %s", r.status, r.body)
+	}
+
+	// A -> B, then back to A.
+	ecB := newKey(t, elliptic.P384())
+	pqB := genMLDSAKey(t)
+	r := e.send(signedReq{path: "device/simplereenroll", body: csrBody(t, ecB, "x"), cert: d.cert, key: d.key, newKey: pqB})
+	if r.status != 200 {
+		t.Fatalf("renewal: %d %s", r.status, r.body)
+	}
+	b := device{tlsCert(r.certs, ecB), pqB}
+	before = signed()
+	wantRefusal(t, "renewal back to the older ML-DSA key", e.send(signedReq{path: "device/simplereenroll",
+		body: csrBody(t, newKey(t, elliptic.P384()), "x"), cert: b.cert, key: b.key, newKey: d.key}), 400, "bad_ml_dsa_key")
+	if n := signed(); n != before {
+		t.Errorf("OpenBao signed %d certificates for a reused key", n-before)
+	}
+}
+
+// The Content-Type of an authenticated CSR POST is checked only after the
+// ML-DSA signature: a wrong signature with a wrong type is still 401
+// bad_signature, so a stolen EC key alone learns nothing more.
+func TestMLDSASignatureCheckedBeforeContentType(t *testing.T) {
+	e := newMLDSAEnv(t)
+	d := e.enrollMLDSA("alice")
+	textPlain := func(h http.Header) { h.Set("Content-Type", "text/plain") }
+	wantRefusal(t, "wrong signature and type", e.send(signedReq{path: "wifi/simpleenroll", body: csrBody(t, newKey(t, elliptic.P384()), "x"),
+		cert: d.cert, key: genMLDSAKey(t), headers: textPlain}), 401, "bad_signature")
+	wantRefusal(t, "wrong signature and type on renewal", e.send(signedReq{path: "device/simplereenroll", body: csrBody(t, newKey(t, elliptic.P384()), "x"),
+		cert: d.cert, key: genMLDSAKey(t), newKey: genMLDSAKey(t), headers: textPlain}), 401, "bad_signature")
+	wantRefusal(t, "right signature, wrong type", e.send(signedReq{path: "wifi/simpleenroll", body: csrBody(t, newKey(t, elliptic.P384()), "x"),
+		cert: d.cert, key: d.key, headers: textPlain}), 415, "unsupported_media_type")
+}

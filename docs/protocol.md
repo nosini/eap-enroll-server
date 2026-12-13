@@ -82,9 +82,18 @@ credential instead.
 
 ### Requests
 
-- `Content-Type: application/pkcs10`; the body is the base64 of the DER
-  CSR. Line breaks are allowed; `Content-Transfer-Encoding` is ignored.
-  At most 16 KiB.
+- `Content-Type: application/pkcs10` is required on the three CSR POSTs
+  (`device/simpleenroll`, `wifi/simpleenroll`, `device/simplereenroll`);
+  media type parameters are allowed, a second `Content-Type` header is
+  not. Anything else is refused with `415 unsupported_media_type`, which
+  uses up no code. On the two authenticated CSR POSTs it is checked after
+  authentication, so a request that also fails authentication gets that
+  error (for example `401 bad_signature`) instead. The body is the base64 of the DER CSR. Line breaks are allowed;
+  `Content-Transfer-Encoding` is ignored. At most 16 KiB.
+- `device/simpleenroll` takes exactly one `Authorization` header value;
+  a request with more than one is answered like a missing bearer
+  (`401 no_code`). Every `401` from `device/simpleenroll` carries
+  `WWW-Authenticate: Bearer`.
 - The CSR must be signed by its key (proof of possession).
 - Keys: for `wifi`, EC on a curve the service lists in `wifi/profile`'s
   `wifi_key_curves` (P-384 if it doesn't send the field). For `device`:
@@ -124,6 +133,7 @@ credential instead.
 | 403 | Device or user disabled, a superseded device credential was reused, or key attestation was refused (`attestation_refused`) | Stop; tell the user |
 | 403 (`ml_dsa_key_required`) | The service requires an ML-DSA key and the request has none: an enrollment or renewal without `ML-DSA-Key`, a renewal without one for a credential that has one, or a credential without one | Stop; tell the user the phone or app can't make the required ML-DSA key |
 | 413 | Body too large | Don't retry |
+| 415 (`unsupported_media_type`) | A CSR POST without `Content-Type: application/pkcs10` | Fix the header and retry; no code was used up |
 | 429 | Rate limited or too many certificates for this device; `Retry-After` in seconds | Wait at least that long |
 | 502 | The certificate authority failed, or the key attestation status list is unavailable (`attestation_status_unavailable`) | Retry later |
 | 500 | Other server error | Retry later |

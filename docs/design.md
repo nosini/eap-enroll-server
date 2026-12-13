@@ -130,6 +130,16 @@ the phone's keystore and that only this service trusts.
    device (it needs a new code). OpenBao's CRLs still list the revoked
    certificates, and the journal keeps the audit events.
 
+TLS 1.3 uses hybrid post-quantum key exchange first (`X25519MLKEM768`,
+then `SecP384r1MLKEM1024`), with P-384 and P-521 as the classical
+groups. P-256 and plain X25519 are not offered, so a phone without
+hybrid post-quantum support falls back to P-384. A 401
+`credential_superseded` answer carries `Connection: close`, which
+closes a connection opened before a credential was replaced: an
+HTTP/1.1 keep-alive connection after the answer, an HTTP/2 connection
+with a GOAWAY once its open streams finish (Go's HTTP/2 server sends no
+`Connection` header but shuts the connection down gracefully).
+
 ## Checks
 
 Before anything is signed:
@@ -142,6 +152,17 @@ Before anything is signed:
   TEE key has no reason to be P-256.
 - A CSR is checked before a code is consumed, so a broken client doesn't
   burn codes.
+- A CSR POST (`device/simpleenroll`, `wifi/simpleenroll`,
+  `device/simplereenroll`) must carry `Content-Type:
+  application/pkcs10`, with parameters allowed; anything else is 415
+  `unsupported_media_type`; so is a request with more than one
+  `Content-Type` header. On `device/simpleenroll` the check runs after
+  the code is known to be usable and before the body is read, so a
+  wrong type uses up no code. On the two authenticated CSR POSTs it
+  runs once the request is fully authenticated (ML-DSA signature
+  verified, the device's rate limit charged, the user still enabled),
+  so a wrong type never stands in for `bad_signature` and isn't
+  charged to the client address.
 
 After OpenBao signs, the result is checked before it is recorded or sent:
 
@@ -159,7 +180,8 @@ After OpenBao signs, the result is checked before it is recorded or sent:
   IDs, DNS, e-mail, IP) are refused.
 - It has no unhandled critical extensions.
 - Its lifetime ends after now and no later than now plus the profile's
-  TTL and five minutes.
+  TTL and five minutes, and its start is no more than five minutes
+  after now.
 - It is signed by a CA from the service's own configuration
   (`wifi_cacerts_file` or `device_ca_file`), not only by the first CA of
   the chain OpenBao returned. For a chain that isn't empty, the check
@@ -209,13 +231,21 @@ are required with it:
   Android's are unreliable; intermediates and the pinned root must be
   valid now.
 - No certificate in the chain, including the pinned root it ends at and
-  the chain's own copy of that root, may have a serial
-  listed as `REVOKED` or `SUSPENDED`. The list is fetched over HTTPS
-  (30 s timeout, 10 MiB limit) at startup and every six hours, and
-  every five minutes after a failed fetch. An empty list counts as a
-  failed fetch. With no
-  successful fetch, or with the last one more than seven days old,
-  attestation fails closed with `502 attestation_status_unavailable`.
+  the chain's own copy of that root, may have a serial in the list:
+  the list is a denylist, so any listed serial refuses with a message
+  naming its status (lower-cased), whatever that status is. A status
+  other than `REVOKED` or `SUSPENDED` is logged once per fetch as
+  `attestation_status_unknown` with its count and up to five examples,
+  so a new status is not silently trusted. The list is fetched over
+  HTTPS with TLS 1.3 as the minimum and hybrid post-quantum key
+  exchange first, with `no-cache` request headers so a cache cannot
+  serve a stale copy; a redirect is followed only over HTTPS to the
+  configured host, at most three times, and refused otherwise. The
+  fetch has a 30 s timeout and a 10 MiB limit and runs at startup and
+  every six hours, and every five minutes after a failed fetch. An
+  empty list counts as a failed fetch. With no successful fetch, or
+  with the last one more than seven days old, attestation fails closed
+  with `502 attestation_status_unavailable`.
 - The leaf has the Android key description extension
   (1.3.6.1.4.1.11129.2.1.17) and no other certificate has it. The
   leaf's public key is the CSR's key.
@@ -226,7 +256,10 @@ are required with it:
 - The key description says both attestation and KeyMint security levels
   are TEE or StrongBox (`require_strongbox` needs both StrongBox), the
   challenge matches, and the hardware-enforced list says origin
-  `GENERATED`, purpose includes `SIGN`, and the root of trust says
+  `GENERATED`; its purpose is a non-empty subset of `SIGN` and
+  `VERIFY` that includes `SIGN`, so any other purpose (`ENCRYPT`,
+  `DECRYPT`, `WRAP_KEY`, `AGREE_KEY`, `ATTEST_KEY`, or an unknown
+  one) is refused with an error naming it; and the root of trust says
   `deviceLocked` with `Verified` or `SelfSigned` boot. `Verified` means
   the OS is signed with the device maker's key and is accepted as it
   is; `verified_boot_keys` doesn't apply to it. `SelfSigned` is what
@@ -299,7 +332,10 @@ on the list yet still pass. Entries whose key isn't a hex serial are
 skipped and logged (`attestation_status_entries_skipped`) rather than
 failing the whole list; a list without a single usable entry counts as
 not loaded. Entries that spell the same serial differently keep the
-status that refuses.
+status that refuses (`REVOKED` over `SUSPENDED` over any other status),
+and every one of them refuses: the list is a denylist, so an unknown
+status is treated like a known one and logged as described above
+rather than trusted.
 
 ## ML-DSA keys
 
@@ -418,6 +454,20 @@ so it needs its own listener (or TLS passthrough, which keeps the peer
 address only with the PROXY protocol, which this service doesn't
 support).
 
+At the connection level, at most 16 connections per client address
+(IPv6 per /64) and 512 connections in total are open at once. A
+connection over a limit is closed as soon as it is accepted, without
+delaying the accept of others, and its slot is freed exactly once when
+it closes. HTTP/2 allows 16 concurrent streams per connection.
+
+`rate_limited` refusals are logged at most 10 times per minute in
+total. Lines over that are counted instead of logged, and the next
+logged line's window reports the count in one
+`rate_limited_suppressed` event, so a flood of them cannot drown the
+audit events around it. The same sampling applies to over-limit
+connection refusals (`connection_refused`, with
+`connection_refused_suppressed` for the dropped count).
+
 ## Audit log
 
 JSON lines on standard error (the journal): `code_created`,
@@ -425,7 +475,9 @@ JSON lines on standard error (the journal): `code_created`,
 `certificate_issued`, `device_disabled`, `cert_revoked`,
 `device_deleted`, `credential_reuse`, `unused_credentials_superseded`,
 `disable_failed`, `revoke_failed`,
-`code_failures_high`, and `<event>_refused` with a
+`code_failures_high`, `rate_limited_suppressed`, `connection_refused`,
+`connection_refused_suppressed`, `tls_handshake_errors_suppressed`,
+and `<event>_refused` with a
 `reason`: `bad_code`, `code_used`, `code_expired`, `no_code`,
 `no_client_cert`, `unknown_cert`, `expired_cert`, `user_disabled`,
 `device_disabled`, `credential_reuse`, `credential_superseded`,
@@ -434,7 +486,13 @@ JSON lines on standard error (the journal): `code_created`,
 `bad_ml_dsa_key`, `bad_signature`, `ml_dsa_key_required`,
 `attestation_status_unavailable`, `unknown_serial`, `revoked_serial`,
 `expired_serial`, `openbao_error`, `openbao_wrong_certificate`,
-`store_error` or `internal_error`. Every refusal
+`store_error`, `internal_error` or `unsupported_media_type`. Failed
+TLS handshakes (the HTTP server's `http: TLS handshake error` lines)
+are logged at most 10 times per minute, with the dropped count in one
+`tls_handshake_errors_suppressed` event; other server error lines are
+unchanged. `rate_limited` refusals are sampled the same way (see
+"Rate limits"). No other refusal is sampled: events such as
+`credential_reuse` and `bad_signature` are always logged. Every refusal
 also sends that reason code in an `Enroll-Error` response header, so the
 client can tell refusals apart that share a status (a 403 is a disabled
 device only for `device_disabled` and `credential_reuse`); the header
@@ -460,8 +518,19 @@ credentials first use, superseded and the ML-DSA key). The schema has a version 
 migrated when the service or an admin command opens an older database.
 The server and the admin commands use the same file and wait up to 10
 seconds for each other's locks, also when they open a new or older
-database at the same time. Expired codes are deleted at start and
-hourly; disabled devices only by `eap-enroll prune`.
+database at the same time. Connections run with `secure_delete(1)`, so
+deleted content is zeroed instead of left in free pages, and the pool
+holds at most eight connections: transactions are short and never ask
+the pool for a second connection while holding one. An ML-DSA key is
+unique across all certificates (a partial unique index on
+`mldsa_key` in schema version 4): recording a certificate whose key
+is already recorded, on the same device or another, is refused as a
+reused key (400 `bad_ml_dsa_key`). The service looks the key up before
+OpenBao signs, and before a first enrollment uses up its code; the
+index decides between racing requests. The migration that adds the index fails and leaves
+the data untouched if existing rows already repeat a key. Expired
+codes are deleted at start and hourly; disabled devices only by
+`eap-enroll prune`.
 
 ## Dependencies
 

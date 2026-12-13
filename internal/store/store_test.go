@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -751,5 +752,181 @@ func TestUsedCredentialTakesNoWriteLock(t *testing.T) {
 	}
 	if err := s.UseCredential(ctx, dev.ID, "b", now); !errors.Is(err, ErrDeviceDisabled) {
 		t.Errorf("disabled device: %v", err)
+	}
+}
+
+// Deleted content is zeroed and the pool is bounded.
+func TestOpenSecureDeleteAndPoolLimit(t *testing.T) {
+	s := newTestStore(t)
+	var secureDelete int
+	if err := s.db.QueryRow(`PRAGMA secure_delete`).Scan(&secureDelete); err != nil {
+		t.Fatal(err)
+	}
+	if secureDelete != 1 {
+		t.Errorf("secure_delete is %d, want 1", secureDelete)
+	}
+	if got := s.db.Stats().MaxOpenConnections; got != 8 {
+		t.Errorf("MaxOpenConnections is %d, want 8", got)
+	}
+}
+
+// An ML-DSA key is recorded once, globally: neither a second device nor
+// a later A->B->A renewal on the same device may reuse it.
+func TestMLDSAKeyGloballyUnique(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	device := func(id string) Device {
+		t.Helper()
+		hash := []byte("code-" + id)
+		if err := s.CreateCode(ctx, hash, "alice", "Phone", now, now.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		d, err := s.UseCode(ctx, hash, id, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	d1 := device("00000000-0000-4000-8000-000000000021")
+	d2 := device("00000000-0000-4000-8000-000000000022")
+	keyA := []byte{0x30, 0x0a, 0x0a}
+	keyB := []byte{0x30, 0x0b, 0x0b}
+	keyC := []byte{0x30, 0x0c, 0x0c}
+	add := func(d Device, serial, presented string, key []byte) error {
+		_, err := s.AddCertificate(ctx, Certificate{
+			Serial: serial, Kind: KindDevice, DeviceID: d.ID,
+			Issued: now, NotAfter: now.Add(time.Hour), MLDSAKey: key,
+		}, presented)
+		return err
+	}
+
+	if err := add(d1, "a1", "", keyA); err != nil {
+		t.Fatalf("first key A: %v", err)
+	}
+	// The same key on a second device is refused as reused, and the
+	// certificate is not recorded.
+	err := add(d2, "b1", "", keyA)
+	if !errors.Is(err, ErrMLDSAKeyReused) || err == nil || !strings.Contains(err.Error(), "ML-DSA key already used") {
+		t.Errorf("same key on a second device: %v, want ErrMLDSAKeyReused", err)
+	}
+	if _, err := s.Certificate(ctx, KindDevice, "b1"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("refused certificate recorded: %v", err)
+	}
+	// A different key on the second device, and no key at all, are fine.
+	if err := add(d2, "b1", "", keyC); err != nil {
+		t.Errorf("different key on the second device: %v", err)
+	}
+	if err := add(d2, "b2", "", nil); err != nil {
+		t.Errorf("no key on the second device: %v", err)
+	}
+
+	// A->B->A on one device: B is a fine renewal, A again is not, even
+	// though A is no longer the newest key of the device.
+	if err := add(d1, "a2", "a1", keyB); err != nil {
+		t.Fatalf("renewal A->B: %v", err)
+	}
+	if err := add(d1, "a3", "a2", keyA); !errors.Is(err, ErrMLDSAKeyReused) {
+		t.Errorf("renewal B->A with the original key: %v, want ErrMLDSAKeyReused", err)
+	}
+	if _, err := s.Certificate(ctx, KindDevice, "a3"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("refused A->A renewal recorded: %v", err)
+	}
+}
+
+// createVersion3 creates a version 3 database (ML-DSA key column, no
+// unique index) and runs the caller's inserts.
+func createVersion3(t *testing.T, path string, inserts ...string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmts := []string{
+		`CREATE TABLE codes (hash BLOB PRIMARY KEY, username TEXT NOT NULL, label TEXT NOT NULL,
+			created INTEGER NOT NULL, expires INTEGER NOT NULL, used INTEGER) STRICT`,
+		`CREATE TABLE devices (id TEXT PRIMARY KEY, username TEXT NOT NULL, label TEXT NOT NULL,
+			created INTEGER NOT NULL, disabled INTEGER) STRICT`,
+		`CREATE TABLE certificates (serial TEXT NOT NULL,
+			kind TEXT NOT NULL CHECK (kind IN ('device', 'wifi')),
+			device_id TEXT NOT NULL REFERENCES devices(id), issued INTEGER NOT NULL,
+			not_after INTEGER NOT NULL, revoked INTEGER, used INTEGER, superseded INTEGER,
+			mldsa_key BLOB, PRIMARY KEY (kind, serial)) STRICT`,
+		`CREATE INDEX certificates_device ON certificates(device_id)`,
+		`INSERT INTO devices VALUES ('d', 'alice', 'Phone', 1, NULL)`,
+	}
+	stmts = append(stmts, inserts...)
+	stmts = append(stmts, `PRAGMA user_version = 3`)
+	for _, stmt := range stmts {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+}
+
+// Migration from version 3 adds the unique index and keeps the data.
+func TestMigrateFromVersion3(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "enroll.db")
+	createVersion3(t, path,
+		`INSERT INTO certificates VALUES ('a', 'device', 'd', 1, 9999999999, NULL, 2, NULL, x'0a0b')`,
+		`INSERT INTO certificates VALUES ('b', 'device', 'd', 2, 9999999999, NULL, NULL, NULL, x'0c0d')`,
+		`INSERT INTO certificates VALUES ('w', 'wifi', 'd', 2, 9999999999, NULL, NULL, NULL, NULL)`,
+	)
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	if c, err := s.Certificate(ctx, KindDevice, "a"); err != nil || len(c.MLDSAKey) != 2 || c.MLDSAKey[0] != 0x0a {
+		t.Errorf("credential a after migration: %+v %v", c, err)
+	}
+	if c, err := s.Certificate(ctx, KindDevice, "b"); err != nil || len(c.MLDSAKey) != 2 || c.MLDSAKey[0] != 0x0c {
+		t.Errorf("credential b after migration: %+v %v", c, err)
+	}
+	var version int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != schemaVersion {
+		t.Errorf("version %d %v, want %d", version, err, schemaVersion)
+	}
+	// The index is live: reusing a migrated key is refused as reused.
+	now := time.Now()
+	if _, err := s.AddCertificate(ctx, Certificate{
+		Serial: "next", Kind: KindDevice, DeviceID: "d",
+		Issued: now, NotAfter: now.Add(time.Hour), MLDSAKey: []byte{0x0a, 0x0b},
+	}, ""); !errors.Is(err, ErrMLDSAKeyReused) {
+		t.Errorf("migrated key reused after migration: %v, want ErrMLDSAKeyReused", err)
+	}
+}
+
+// Duplicated ML-DSA keys in a version 3 database make the migration
+// fail with a clear error; the data and version stay untouched.
+func TestMigrateVersion3DuplicateMLDSAKeyFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "enroll.db")
+	createVersion3(t, path,
+		`INSERT INTO certificates VALUES ('a', 'device', 'd', 1, 9999999999, NULL, NULL, NULL, x'0102')`,
+		`INSERT INTO certificates VALUES ('b', 'device', 'd', 2, 9999999999, NULL, NULL, NULL, x'0102')`,
+	)
+	s, err := Open(path)
+	if err == nil {
+		s.Close()
+		t.Fatal("migration over duplicate ML-DSA keys accepted")
+	}
+	if !strings.Contains(err.Error(), "certificates_mldsa_key") || !strings.Contains(err.Error(), "UNIQUE") {
+		t.Errorf("migration error %q, want it to name the ML-DSA key index and the UNIQUE failure", err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var version, count, indexes int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	db.QueryRow(`SELECT count(*) FROM certificates`).Scan(&count)
+	db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'certificates_mldsa_key'`).Scan(&indexes)
+	if version != 3 || count != 2 || indexes != 0 {
+		t.Errorf("after failed migration: version %d, certificates %d, index %d; want 3, 2, 0", version, count, indexes)
 	}
 }

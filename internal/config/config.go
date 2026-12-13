@@ -229,6 +229,22 @@ func (c *Config) validate() error {
 			errs = append(errs, fmt.Errorf("%s: %s is not a regular file", name, v))
 		}
 	}
+	// secretFile additionally requires key and credential files to be
+	// 0640 or stricter: no execute bits, no group or other write, and
+	// nothing at all for others. A stat failure was
+	// already reported by file.
+	secretFile := func(name, v string) {
+		if v == "" {
+			return
+		}
+		st, err := os.Stat(v)
+		if err != nil || !st.Mode().IsRegular() {
+			return
+		}
+		if mode := st.Mode().Perm(); mode&^0o640 != 0 {
+			errs = append(errs, fmt.Errorf("%s %s has mode %04o, must be 0640 or stricter", name, v, mode))
+		}
+	}
 	need("listen", c.Listen)
 	need("database", c.Database)
 	// It goes into the QR code verbatim and the client appends
@@ -238,6 +254,7 @@ func (c *Config) validate() error {
 	}
 	file("tls_cert_file", c.TLSCertFile, false)
 	file("tls_key_file", c.TLSKeyFile, false)
+	secretFile("tls_key_file", c.TLSKeyFile)
 	file("setup_ca_file", c.SetupCAFile, false)
 	file("device_ca_file", c.DeviceCAFile, false)
 	file("wifi_cacerts_file", c.WifiCACertsFile, false)
@@ -262,6 +279,8 @@ func (c *Config) validate() error {
 	file("openbao.ca_file", o.CAFile, false)
 	file("openbao.role_id_file", o.RoleIDFile, false)
 	file("openbao.secret_id_file", o.SecretIDFile, false)
+	secretFile("openbao.role_id_file", o.RoleIDFile)
+	secretFile("openbao.secret_id_file", o.SecretIDFile)
 	for name, v := range map[string]string{
 		"approle_mount": o.AppRoleMount, "wifi_mount": o.WifiMount, "wifi_role": o.WifiRole,
 		"device_mount": o.DeviceMount, "device_role": o.DeviceRole, "kv_mount": o.KVMount,
@@ -333,6 +352,46 @@ func (c *Config) validate() error {
 	return errors.Join(errs...)
 }
 
+// ParsePEMCertificates parses PEM certificates and nothing else: only
+// whitespace may surround the blocks, and every BEGIN block in the data
+// must parse (pem.Decode skips a corrupt block to reach the next good
+// one, which would otherwise hide the bad one). On an error it also
+// returns the certificates parsed until then, so a caller that must
+// act on a partly parsed answer can still find their serials.
+func ParsePEMCertificates(data []byte) ([]*x509.Certificate, error) {
+	raw := data
+	var certs []*x509.Certificate
+	for {
+		raw = bytes.TrimLeft(raw, " \t\r\n")
+		if len(raw) == 0 {
+			break
+		}
+		if !bytes.HasPrefix(raw, []byte("-----BEGIN ")) {
+			return certs, errors.New("PEM data that isn't a certificate")
+		}
+		var block *pem.Block
+		block, raw = pem.Decode(raw)
+		if block == nil {
+			return certs, errors.New("malformed PEM block")
+		}
+		if block.Type != "CERTIFICATE" {
+			return certs, fmt.Errorf("unexpected PEM block %q", block.Type)
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return certs, err
+		}
+		certs = append(certs, cert)
+	}
+	if bytes.Count(data, []byte("-----BEGIN")) != len(certs) {
+		return certs, errors.New("malformed PEM block")
+	}
+	if len(certs) == 0 {
+		return nil, errors.New("no certificate")
+	}
+	return certs, nil
+}
+
 // ReadCertificates reads all certificates from a PEM file; it fails on
 // anything else in the file and on an empty file.
 func ReadCertificates(path string) ([]*x509.Certificate, error) {
@@ -340,27 +399,9 @@ func ReadCertificates(path string) ([]*x509.Certificate, error) {
 	if err != nil {
 		return nil, err
 	}
-	var certs []*x509.Certificate
-	for {
-		var block *pem.Block
-		block, raw = pem.Decode(raw)
-		if block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			return nil, fmt.Errorf("%s: unexpected PEM block %q", path, block.Type)
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
-		}
-		certs = append(certs, cert)
-	}
-	if len(bytes.TrimSpace(raw)) != 0 {
-		return nil, fmt.Errorf("%s: data that is not PEM", path)
-	}
-	if len(certs) == 0 {
-		return nil, fmt.Errorf("%s: no certificates", path)
+	certs, err := ParsePEMCertificates(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return certs, nil
 }

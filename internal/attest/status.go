@@ -6,6 +6,7 @@ package attest
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -62,13 +63,32 @@ func NewStatusList(rawURL string, log *slog.Logger) (*StatusList, error) {
 	if log == nil {
 		log = slog.Default()
 	}
+	// The list decides whether attestation keys are trusted, so it is
+	// fetched over TLS 1.3 with hybrid post-quantum key exchange first,
+	// and a redirect may only stay on the configured host: a redirect
+	// elsewhere would let that host decide which serials are revoked.
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		TLSClientConfig: &tls.Config{
+			MinVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024, tls.CurveP384, tls.CurveP521},
+		},
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		MaxIdleConns:          2,
+		ForceAttemptHTTP2:     true,
+	}
 	client := &http.Client{
-		Timeout: statusTimeout,
+		Timeout:   statusTimeout,
+		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if req.URL.Scheme != "https" {
 				return errors.New("status URL redirected to a non-https URL")
 			}
-			if len(via) >= 10 {
+			if !strings.EqualFold(req.URL.Host, u.Host) {
+				return fmt.Errorf("status URL redirected to a different host %q, configured host is %q", req.URL.Host, u.Host)
+			}
+			if len(via) > 3 {
 				return errors.New("too many status URL redirects")
 			}
 			return nil
@@ -119,6 +139,10 @@ func (l *StatusList) Refresh(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Bypass caches: a cached copy could keep a revoked serial trusted
+	// past its revocation.
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Header.Set("Pragma", "no-cache")
 	resp, err := l.client.Do(req)
 	if err != nil {
 		return err
@@ -134,12 +158,15 @@ func (l *StatusList) Refresh(ctx context.Context) error {
 	if len(body) > statusMaxBody {
 		return fmt.Errorf("status list is larger than %d bytes", statusMaxBody)
 	}
-	entries, skipped, err := parseStatusList(body)
+	entries, skipped, unknown, err := parseStatusList(body)
 	if err != nil {
 		return err
 	}
 	if len(skipped) > 0 {
 		l.log.Warn("attestation_status_entries_skipped", "count", len(skipped), "examples", skipped[:min(len(skipped), 5)])
+	}
+	if len(unknown) > 0 {
+		l.log.Warn("attestation_status_unknown", "count", len(unknown), "examples", unknown[:min(len(unknown), 5)])
 	}
 	l.mu.Lock()
 	l.entries = entries
@@ -150,28 +177,46 @@ func (l *StatusList) Refresh(ctx context.Context) error {
 }
 
 // statusRank orders statuses for entries that name the same serial in
-// different spellings: the one that refuses wins.
+// different spellings. Every listed serial is refused; the ranking only
+// makes the status that is logged and reported independent of map
+// order: REVOKED, then SUSPENDED, then any other named status, then an
+// empty one (statusWins breaks ties).
 func statusRank(status string) int {
 	switch status {
 	case "REVOKED":
-		return 2
+		return 3
 	case "SUSPENDED":
-		return 1
+		return 2
+	case "":
+		return 0
 	}
-	return 0
+	return 1
 }
 
-// parseStatusList returns the entries by normalized serial, and the keys
-// it skipped because they aren't serials: one odd entry mustn't turn the
-// whole list, and with it every attestation, away.
-func parseStatusList(body []byte) (entries map[string]string, skipped []string, err error) {
+// statusWins reports whether status replaces old for the same serial:
+// the higher rank, or for equal ranks the first in byte order.
+func statusWins(status, old string) bool {
+	if r, o := statusRank(status), statusRank(old); r != o {
+		return r > o
+	}
+	return status < old
+}
+
+// parseStatusList returns the entries by normalized serial, the keys
+// it skipped because they aren't serials (one odd entry mustn't turn
+// the whole list, and with it every attestation, away), and the
+// entries whose status is neither REVOKED nor SUSPENDED, as
+// "serial:status" sorted by serial: the list is a denylist, so such
+// entries refuse in Check and are logged here rather than silently
+// trusted.
+func parseStatusList(body []byte) (entries map[string]string, skipped, unknown []string, err error) {
 	var doc struct {
 		Entries map[string]struct {
 			Status string `json:"status"`
 		} `json:"entries"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
-		return nil, nil, fmt.Errorf("status list is not JSON: %w", err)
+		return nil, nil, nil, fmt.Errorf("status list is not JSON: %w", err)
 	}
 	entries = make(map[string]string, len(doc.Entries))
 	for text, entry := range doc.Entries {
@@ -181,7 +226,7 @@ func parseStatusList(body []byte) (entries map[string]string, skipped []string, 
 			continue
 		}
 		key, status := n.Text(16), strings.ToUpper(entry.Status)
-		if old, ok := entries[key]; !ok || statusRank(status) > statusRank(old) {
+		if old, ok := entries[key]; !ok || statusWins(status, old) {
 			entries[key] = status
 		}
 	}
@@ -189,14 +234,26 @@ func parseStatusList(body []byte) (entries map[string]string, skipped []string, 
 	// Google's list is never empty; an empty one is a broken answer, and
 	// accepting it would silently turn revocation checks off.
 	if len(entries) == 0 {
-		return nil, nil, errors.New("status list has no entries")
+		return nil, nil, nil, errors.New("status list has no entries")
 	}
-	return entries, skipped, nil
+	serials := make([]string, 0, len(entries))
+	for serial := range entries {
+		serials = append(serials, serial)
+	}
+	slices.Sort(serials)
+	for _, serial := range serials {
+		if status := entries[serial]; status != "REVOKED" && status != "SUSPENDED" {
+			unknown = append(unknown, serial+":"+status)
+		}
+	}
+	return entries, skipped, unknown, nil
 }
 
-// Check refuses revoked or suspended certificates and fails closed when
-// the list is configured but missing or stale. A nil list means the
-// revocation list isn't configured.
+// Check refuses every certificate whose serial is in the list,
+// whatever its status (the list is a denylist, so a status this
+// program doesn't know must not pass), and fails closed when the list
+// is configured but missing or stale. A nil list means the revocation
+// list isn't configured.
 func (l *StatusList) Check(chain []*x509.Certificate, now time.Time) error {
 	if l == nil || l.url == "" {
 		return nil
@@ -211,10 +268,20 @@ func (l *StatusList) Check(chain []*x509.Certificate, now time.Time) error {
 			continue
 		}
 		serial := cert.SerialNumber.Text(16)
-		switch l.entries[serial] {
-		case "REVOKED", "SUSPENDED":
+		status, listed := l.entries[serial]
+		switch {
+		case !listed:
+			continue
+		case status == "REVOKED" || status == "SUSPENDED":
 			return fmt.Errorf("attestation certificate %d with serial %s is %s",
-				i, serial, strings.ToLower(l.entries[serial]))
+				i, serial, strings.ToLower(status))
+		default:
+			lower := strings.ToLower(status)
+			if lower == "" {
+				lower = `""`
+			}
+			return fmt.Errorf("attestation certificate %d with serial %s is listed with status %s",
+				i, serial, lower)
 		}
 	}
 	return nil

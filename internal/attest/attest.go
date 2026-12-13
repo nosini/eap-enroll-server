@@ -47,8 +47,32 @@ const (
 
 const (
 	purposeSign   = 2
+	purposeVerify = 3
 	originCreated = 0
 )
+
+// purposeName names an Android Keystore purpose (KmPurpose) for errors;
+// an unknown value is named by number.
+func purposeName(p int) string {
+	switch p {
+	case 0:
+		return "ENCRYPT"
+	case 1:
+		return "DECRYPT"
+	case purposeSign:
+		return "SIGN"
+	case purposeVerify:
+		return "VERIFY"
+	case 5:
+		return "WRAP_KEY"
+	case 6:
+		return "AGREE_KEY"
+	case 7:
+		return "ATTEST_KEY"
+	default:
+		return fmt.Sprintf("unknown %d", p)
+	}
+}
 
 const (
 	bootVerified   = 0
@@ -308,6 +332,18 @@ func Verify(chain []*x509.Certificate, pub crypto.PublicKey, challenge []byte, p
 	purposes, err := decodeIntegerSet(field)
 	if err != nil {
 		return res, fmt.Errorf("hardware-enforced purpose: %w", err)
+	}
+	// The attested key only ever signs (and may verify): any other
+	// purpose, empty set included, is refused naming the purpose. This
+	// is the one purpose check, so it covers the EC device key and the
+	// ML-DSA key alike.
+	if len(purposes) == 0 {
+		return res, errors.New("hardware-enforced purpose is empty and does not include SIGN")
+	}
+	for _, p := range purposes {
+		if p != purposeSign && p != purposeVerify {
+			return res, fmt.Errorf("hardware-enforced purpose includes %s, only SIGN and VERIFY are allowed", purposeName(p))
+		}
 	}
 	if !slices.Contains(purposes, purposeSign) {
 		return res, errors.New("key purpose does not include SIGN")

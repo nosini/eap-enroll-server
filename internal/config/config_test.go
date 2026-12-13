@@ -5,7 +5,14 @@
 package config
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"slices"
@@ -260,6 +267,107 @@ func TestCheckHTTPSURL(t *testing.T) {
 	} {
 		if err := CheckHTTPSURL(tc.raw, tc.parts); err == nil {
 			t.Errorf("%s accepted", tc.raw)
+		}
+	}
+}
+
+// The TLS key and the AppRole credential files must not be writable by
+// the group or accessible by others: 0640 or stricter.
+func TestSecretFileModes(t *testing.T) {
+	pathOf := func(v map[string]any, field string) string {
+		if field == "tls_key_file" {
+			return v[field].(string)
+		}
+		return v["openbao"].(map[string]any)[strings.TrimPrefix(field, "openbao.")].(string)
+	}
+	for _, field := range []string{"tls_key_file", "openbao.role_id_file", "openbao.secret_id_file"} {
+		for _, mode := range []os.FileMode{0o600, 0o640, 0o400} {
+			dir, v := valid(t)
+			p := pathOf(v, field)
+			if err := os.Chmod(p, mode); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(write(t, dir, v)); err != nil {
+				t.Errorf("%s mode %04o refused: %v", field, mode, err)
+			}
+		}
+		for _, mode := range []os.FileMode{0o644, 0o660, 0o604, 0o602, 0o700, 0o740, 0o750} {
+			dir, v := valid(t)
+			p := pathOf(v, field)
+			if err := os.Chmod(p, mode); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(write(t, dir, v))
+			if err == nil {
+				t.Errorf("%s mode %04o accepted", field, mode)
+				continue
+			}
+			for _, want := range []string{field, p, fmt.Sprintf("%04o", mode), "0640 or stricter"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("%s mode %04o: error %q does not contain %q", field, mode, err, want)
+				}
+			}
+		}
+	}
+}
+
+// ReadCertificates accepts only PEM certificates surrounded by
+// whitespace: junk around a block, or a corrupt block that pem.Decode
+// would skip, is refused.
+func TestReadCertificatesStrict(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(0x1234), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	corrupt := "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n"
+	writeCerts := func(content string) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "certs.pem")
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	for name, tc := range map[string]struct {
+		content string
+		want    int
+	}{
+		"one certificate":       {cert, 1},
+		"whitespace around two": {"\n\t" + cert + " \r\n" + cert + "\n", 2},
+	} {
+		certs, err := ReadCertificates(writeCerts(tc.content))
+		if err != nil || len(certs) != tc.want {
+			t.Errorf("%s: %d certificates, %v; want %d", name, len(certs), err, tc.want)
+		}
+	}
+	for name, tc := range map[string]struct {
+		content string
+		want    string
+	}{
+		"junk before":          {"garbage\n" + cert, "PEM data that isn't a certificate"},
+		"junk between":         {cert + "garbage\n" + cert, "PEM data that isn't a certificate"},
+		"junk after":           {cert + "garbage", "PEM data that isn't a certificate"},
+		"corrupted then valid": {corrupt + cert, "malformed PEM block"},
+		"valid then corrupted": {cert + corrupt, "malformed PEM block"},
+		"empty":                {"", "no certificate"},
+		"whitespace only":      {" \n\t", "no certificate"},
+		"private key block": {string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte{1}})),
+			"unexpected PEM block"},
+	} {
+		p := writeCerts(tc.content)
+		certs, err := ReadCertificates(p)
+		if err == nil || len(certs) != 0 {
+			t.Errorf("%s: %d certificates, %v; want a refusal", name, len(certs), err)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), p) {
+			t.Errorf("%s: error %q, want %q naming %s", name, err, tc.want, p)
 		}
 	}
 }

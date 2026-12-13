@@ -149,8 +149,12 @@ func serve(args []string) error {
 		}
 	}()
 
+	ln, err := a.svc.Listen()
+	if err != nil {
+		return err
+	}
 	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServeTLS("", "") }()
+	go func() { errc <- srv.ServeTLS(ln, "", "") }()
 	slog.Info("listening", "address", a.cfg.Listen)
 	select {
 	case err := <-errc:

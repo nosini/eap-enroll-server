@@ -20,7 +20,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -94,7 +96,12 @@ func (s *Service) Handler() (http.Handler, error) {
 				w.Write(profile)
 			}))
 	}
-	return mux, nil
+	// Every answer carries nosniff, so a client never sniffs a body
+	// into a different type than the one it was sent as.
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		mux.ServeHTTP(w, r)
+	}), nil
 }
 
 func cacertsBody(path string) ([]byte, error) {
@@ -127,7 +134,27 @@ func (s *Service) refuse(w http.ResponseWriter, r *http.Request, event string, e
 	if f.Status >= 500 {
 		level = slog.LevelError
 	}
-	s.log.Log(r.Context(), level, event+"_refused", attrs...)
+	// rate_limited lines are sampled: an unauthenticated flood of them
+	// must not drown the audit events that follow. Every other refusal
+	// is always logged.
+	if f.Reason == "rate_limited" && s.refusalLog != nil {
+		if allowed, suppressed := s.refusalLog.allow(s.clockNow()); allowed {
+			s.log.Log(r.Context(), level, event+"_refused", attrs...)
+			if suppressed > 0 {
+				s.log.Warn("rate_limited_suppressed", "count", suppressed)
+			}
+		}
+	} else {
+		s.log.Log(r.Context(), level, event+"_refused", attrs...)
+	}
+	if f.Reason == "credential_superseded" {
+		// Close keep-alive connections opened before the credential was
+		// replaced, so the phone reconnects with the current one.
+		w.Header().Set("Connection", "close")
+	}
+	if f.Status == http.StatusUnauthorized && r.URL != nil && r.URL.Path == estPrefix+"device/simpleenroll" {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+	}
 	if f.Reason == "too_many_certificates" {
 		w.Header().Set("Retry-After", strconv.Itoa(tooManyCertificatesRetry))
 	}
@@ -317,12 +344,33 @@ func (s *Service) respond(w http.ResponseWriter, certs []*x509.Certificate) {
 }
 
 func bearer(r *http.Request) (string, bool) {
-	scheme, value, ok := strings.Cut(r.Header.Get("Authorization"), " ")
+	// More than one Authorization header is refused like a missing or
+	// invalid bearer, so a second value can't be smuggled past the
+	// first (the same strictness as the ML-DSA headers).
+	values := r.Header.Values("Authorization")
+	if len(values) != 1 {
+		return "", false
+	}
+	scheme, value, ok := strings.Cut(values[0], " ")
 	if !ok || !strings.EqualFold(scheme, "Bearer") {
 		return "", false
 	}
 	value = strings.TrimSpace(value)
 	return value, value != ""
+}
+
+// checkCSRContentType requires a CSR POST to carry
+// Content-Type: application/pkcs10 (parameters allowed).
+func checkCSRContentType(r *http.Request) error {
+	values := r.Header.Values("Content-Type")
+	if len(values) != 1 {
+		return fail(http.StatusUnsupportedMediaType, "unsupported_media_type", "unsupported media type", nil)
+	}
+	media, _, err := mime.ParseMediaType(values[0])
+	if err != nil || !strings.EqualFold(media, "application/pkcs10") {
+		return fail(http.StatusUnsupportedMediaType, "unsupported_media_type", "unsupported media type", nil)
+	}
+	return nil
 }
 
 // codeFailed records a wrong, used or expired code and logs the one
@@ -383,6 +431,12 @@ func (s *Service) handleDeviceEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	default:
 		s.refuse(w, r, event, fail(500, "store_error", "internal error", err))
+		return
+	}
+	// The Content-Type is checked after the code (so a wrong one learns
+	// nothing about it) and before the body is read; it uses up no code.
+	if err := checkCSRContentType(r); err != nil {
+		s.refuse(w, r, event, err)
 		return
 	}
 	// Nothing up to EnrollDevice uses up the code: a bad CSR, ML-DSA key
@@ -571,6 +625,13 @@ func (s *Service) checkUser(w http.ResponseWriter, r *http.Request, event string
 func (s *Service) handleEnroll(event string, p profile) http.HandlerFunc {
 	return s.authenticated(event, maxBody, func(w http.ResponseWriter, r *http.Request, a authRequest) {
 		dev := a.dev
+		// Checked only once the request is fully authenticated (the
+		// ML-DSA signature verified, the device's own rate limit
+		// charged), so a wrong type can't stand in for bad_signature.
+		if err := checkCSRContentType(r); err != nil {
+			s.refuse(w, r, event, err, "device", dev.ID, "username", dev.Username)
+			return
+		}
 		csr, err := readCSR(a.body, p)
 		if err != nil {
 			s.refuse(w, r, event, err, "device", dev.ID, "username", dev.Username)
@@ -736,6 +797,12 @@ func (s *Service) TLSConfig() (*tls.Config, error) {
 		ClientAuth:     tls.VerifyClientCertIfGiven,
 		ClientCAs:      pool,
 		NextProtos:     []string{"h2", "http/1.1"},
+		// Hybrid post-quantum key exchange first; the classical floor
+		// is P-384. No P-256 and no plain X25519 are offered, so a
+		// phone without hybrid PQ falls back to P-384.
+		CurvePreferences: []tls.CurveID{
+			tls.X25519MLKEM768, tls.SecP384r1MLKEM1024, tls.CurveP384, tls.CurveP521,
+		},
 		// A resumed session carries the client certificate of its first
 		// handshake, which may be a device credential the phone has
 		// since replaced; presenting that is reuse.
@@ -790,6 +857,14 @@ func (s *Service) Server() (*http.Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.handshakeLog == nil {
+		s.handshakeLog = newLogSampler(sampleLimit, sampleWindow)
+	}
+	errorLog := log.New(&sampledErrorWriter{
+		log:     s.log,
+		sampler: s.handshakeLog,
+		now:     func() time.Time { return s.clockNow() },
+	}, "", 0)
 	return &http.Server{
 		Addr:              s.cfg.Listen,
 		Handler:           handler,
@@ -800,6 +875,7 @@ func (s *Service) Server() (*http.Server, error) {
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    maxHeaderBytes,
-		ErrorLog:          slog.NewLogLogger(s.log.Handler(), slog.LevelWarn),
+		ErrorLog:          errorLog,
+		HTTP2:             &http.HTTP2Config{MaxConcurrentStreams: 16},
 	}, nil
 }

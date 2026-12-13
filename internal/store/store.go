@@ -33,6 +33,9 @@ var (
 	ErrDeviceDisabled      = errors.New("device is disabled")
 	ErrTooManyCertificates = errors.New("too many certificates for this device")
 	ErrSuperseded          = errors.New("device credential was superseded")
+	// ErrMLDSAKeyReused means the ML-DSA key is already recorded for
+	// another certificate; keys are unique across all devices.
+	ErrMLDSAKeyReused = errors.New("ML-DSA key already used by another certificate")
 )
 
 // Certificate kinds.
@@ -61,7 +64,7 @@ func limits(kind string) (valid, issued int) {
 }
 
 // schemaVersion is stored in PRAGMA user_version.
-const schemaVersion = 3
+const schemaVersion = 4
 
 // schema creates the current version in an empty database.
 var schema = []string{
@@ -93,6 +96,7 @@ var schema = []string{
 		PRIMARY KEY (kind, serial)
 	) STRICT`,
 	`CREATE INDEX certificates_device ON certificates(device_id)`,
+	`CREATE UNIQUE INDEX certificates_mldsa_key ON certificates(mldsa_key) WHERE mldsa_key IS NOT NULL`,
 }
 
 // migrations[v] brings a database from version v+1 to v+2.
@@ -109,6 +113,12 @@ var migrations = [][]string{
 	// requests. Existing ones have none.
 	{
 		`ALTER TABLE certificates ADD COLUMN mldsa_key BLOB`,
+	},
+	// 3 -> 4: an ML-DSA key belongs to one credential only, ever. Creating
+	// the index fails (and the migration rolls back, data untouched) if
+	// existing rows already repeat a key.
+	{
+		`CREATE UNIQUE INDEX certificates_mldsa_key ON certificates(mldsa_key) WHERE mldsa_key IS NOT NULL`,
 	},
 }
 
@@ -154,10 +164,17 @@ func Open(path string) (*Store, error) {
 	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", busyTimeout.Milliseconds()))
 	q.Add("_pragma", "synchronous(FULL)")
 	q.Add("_pragma", "foreign_keys(1)")
+	// Zero deleted content instead of leaving it in free pages.
+	q.Add("_pragma", "secure_delete(1)")
 	db, err := sql.Open("sqlite", path+"?"+q.Encode())
 	if err != nil {
 		return nil, err
 	}
+	// Eight connections are plenty: work either takes no write lock or
+	// holds one transaction at a time (nothing here asks the pool for a
+	// second connection while holding a transaction), and more idle
+	// connections would only hold the database open.
+	db.SetMaxOpenConns(8)
 	s := &Store{db: db}
 	if err := setWAL(db); err != nil {
 		db.Close()
@@ -226,7 +243,10 @@ func (s *Store) migrate() error {
 	}
 	for _, stmt := range stmts {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return err
+			// Name the statement: creating the ML-DSA key index over
+			// rows that already repeat a key fails here and must say
+			// why, not drop data to get past it.
+			return fmt.Errorf("migration %q: %w", stmt, err)
 		}
 	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
@@ -371,6 +391,9 @@ func (s *Store) AddCertificate(ctx context.Context, c Certificate, presented str
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO certificates (serial, kind, device_id, issued, not_after, mldsa_key) VALUES (?, ?, ?, ?, ?, ?)`,
 		c.Serial, c.Kind, c.DeviceID, unix(c.Issued), unix(c.NotAfter), c.MLDSAKey); err != nil {
+		if isMLDSAKeyReused(err) {
+			return nil, fmt.Errorf("%w: ML-DSA key already recorded for another certificate", ErrMLDSAKeyReused)
+		}
 		return nil, err
 	}
 	if c.Kind == KindDevice && presented != "" {
@@ -379,6 +402,22 @@ func (s *Store) AddCertificate(ctx context.Context, c Certificate, presented str
 		}
 	}
 	return superseded, tx.Commit()
+}
+
+// isMLDSAKeyReused reports whether err is the unique-index violation on
+// certificates(mldsa_key), as opposed to a reused (kind, serial) key.
+func isMLDSAKeyReused(err error) bool {
+	var se *sqlite.Error
+	return errors.As(err, &se) && se.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE &&
+		strings.Contains(err.Error(), "mldsa_key")
+}
+
+// MLDSAKeyUsed reports whether any certificate, of any device and in
+// any state, was recorded with the ML-DSA key.
+func (s *Store) MLDSAKeyUsed(ctx context.Context, key []byte) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM certificates WHERE mldsa_key = ?`, key).Scan(&n)
+	return n > 0, err
 }
 
 // CheckIssue reports whether the device may get another certificate of

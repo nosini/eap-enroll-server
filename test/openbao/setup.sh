@@ -10,6 +10,8 @@ export BAO_ADDR=https://127.0.0.1:8200 BAO_CACERT=$D/baotls/vault-ca.pem BAO_TOK
 pkill -f "[b]ao server -dev" || true
 while pgrep -f "[b]ao server -dev" >/dev/null; do sleep 0.5; done
 rm -rf baotls pki state && mkdir -p baotls pki state
+# The service refuses key and credential files readable by others.
+umask 027
 setsid nohup bao server -dev -dev-tls -dev-tls-cert-dir="$D/baotls" -dev-root-token-id=root \
   -dev-listen-address=127.0.0.1:8200 >state/bao.log 2>&1 &
 for _ in $(seq 60); do bao status >/dev/null 2>&1 && break; sleep 0.5; done

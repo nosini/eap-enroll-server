@@ -611,6 +611,7 @@ func TestNoSessionResumption(t *testing.T) {
 	// The phone's next connection does a full handshake with it.
 	req, _ := http.NewRequest(http.MethodPost, e.srv.URL+estPrefix+"wifi/simpleenroll",
 		bytes.NewReader(csrBody(t, newKey(t, elliptic.P384()), "x")))
+	req.Header.Set("Content-Type", "application/pkcs10")
 	resp, err := phone.Do(req)
 	if err != nil {
 		t.Fatal(err)

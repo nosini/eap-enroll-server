@@ -13,7 +13,6 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -125,7 +124,14 @@ func New(cfg config.OpenBao) (*Client, error) {
 	for _, c := range certs {
 		pool.AddCert(c)
 	}
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: cfg.TLSServerName, RootCAs: pool}
+	// TLS 1.3 only, hybrid post-quantum key exchange first: the AppRole
+	// secret ID goes over every login, and neither P-256 nor plain
+	// X25519 is offered.
+	tlsConfig := &tls.Config{
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024, tls.CurveP384, tls.CurveP521},
+		ServerName:       cfg.TLSServerName, RootCAs: pool,
+	}
 	transport := &http.Transport{
 		TLSClientConfig:     tlsConfig,
 		TLSHandshakeTimeout: 10 * time.Second,
@@ -563,41 +569,7 @@ func enabledUser(groups map[string]any, username string) (string, error) {
 // error it also returns the certificates parsed until then, so a sign
 // answer's serial can still be found to revoke it.
 func parsePEMCertificates(s string) ([]*x509.Certificate, error) {
-	raw := []byte(s)
-	var certs []*x509.Certificate
-	for {
-		// pem.Decode skips text before a block; only whitespace may be
-		// there.
-		raw = bytes.TrimLeft(raw, " \t\r\n")
-		if len(raw) == 0 {
-			break
-		}
-		if !bytes.HasPrefix(raw, []byte("-----BEGIN ")) {
-			return certs, errors.New("PEM data that isn't a certificate")
-		}
-		var block *pem.Block
-		block, raw = pem.Decode(raw)
-		if block == nil {
-			return certs, errors.New("malformed PEM block")
-		}
-		if block.Type != "CERTIFICATE" {
-			return certs, fmt.Errorf("unexpected PEM block %q", block.Type)
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return certs, err
-		}
-		certs = append(certs, cert)
-	}
-	// pem.Decode also skips a corrupt block to return the next good one:
-	// every block must have been parsed.
-	if bytes.Count([]byte(s), []byte("-----BEGIN")) != len(certs) {
-		return certs, errors.New("malformed PEM block")
-	}
-	if len(certs) == 0 {
-		return nil, errors.New("no certificate")
-	}
-	return certs, nil
+	return config.ParsePEMCertificates([]byte(s))
 }
 
 // SerialText is the form serials are stored in: lowercase hex of the

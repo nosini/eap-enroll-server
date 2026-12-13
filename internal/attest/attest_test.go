@@ -345,7 +345,7 @@ func TestVerifyPolicy(t *testing.T) {
 		{"missing origin", "origin is missing", func(k *keyDesc, _ *Policy) {
 			k.hardware = removeField(k.hardware, authOrigin)
 		}},
-		{"no SIGN purpose", "purpose does not include SIGN", func(k *keyDesc, _ *Policy) {
+		{"no SIGN purpose, DECRYPT instead", "includes DECRYPT", func(k *keyDesc, _ *Policy) {
 			k.hardware = setField(k.hardware, authPurpose, setOf(integer(1)))
 		}},
 		{"missing purpose", "purpose is missing", func(k *keyDesc, _ *Policy) {
@@ -487,6 +487,71 @@ func TestVerifyPolicy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The hardware-enforced purposes must be a non-empty subset of
+// {SIGN, VERIFY} including SIGN. Verify is the one check behind both
+// the EC device-key and the ML-DSA-key attestation paths in the enroll
+// service, so the cases below cover both through it.
+func TestVerifyPurposes(t *testing.T) {
+	challenge := []byte("challenge")
+	withPurposes := func(purposes ...int) keyDesc {
+		kd := goodDescription(challenge)
+		var parts [][]byte
+		for _, p := range purposes {
+			parts = append(parts, integer(p))
+		}
+		kd.hardware = setField(kd.hardware, authPurpose, setOf(parts...))
+		return kd
+	}
+	for _, purposes := range [][]int{{purposeSign}, {purposeSign, purposeVerify}, {purposeVerify, purposeSign}} {
+		f := newFixture(t, withPurposes(purposes...))
+		if _, err := Verify(f.chain, f.key.Public(), challenge, f.policy, nil, time.Now()); err != nil {
+			t.Errorf("purposes %v refused: %v", purposes, err)
+		}
+	}
+	refused := map[string]struct {
+		purposes []int
+		want     string
+	}{
+		"VERIFY only":          {[]int{purposeVerify}, "does not include SIGN"},
+		"empty":                {nil, "purpose is empty"},
+		"ENCRYPT only":         {[]int{0}, "includes ENCRYPT"},
+		"DECRYPT only":         {[]int{1}, "includes DECRYPT"},
+		"SIGN and ENCRYPT":     {[]int{purposeSign, 0}, "includes ENCRYPT"},
+		"SIGN and DECRYPT":     {[]int{purposeSign, 1}, "includes DECRYPT"},
+		"SIGN and WRAP_KEY":    {[]int{purposeSign, 5}, "includes WRAP_KEY"},
+		"SIGN and AGREE_KEY":   {[]int{purposeSign, 6}, "includes AGREE_KEY"},
+		"SIGN and ATTEST_KEY":  {[]int{purposeSign, 7}, "includes ATTEST_KEY"},
+		"SIGN and purpose 4":   {[]int{purposeSign, 4}, "includes unknown 4"},
+		"SIGN and purpose 99":  {[]int{purposeSign, 99}, "includes unknown 99"},
+		"VERIFY and AGREE_KEY": {[]int{purposeVerify, 6}, "includes AGREE_KEY"},
+	}
+	for name, tc := range refused {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, withPurposes(tc.purposes...))
+			_, err := Verify(f.chain, f.key.Public(), challenge, f.policy, nil, time.Now())
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("purposes %v: error %v, want %q", tc.purposes, err, tc.want)
+			}
+		})
+	}
+
+	// The same refusal for a key whose public key is ML-DSA: the leaf
+	// attests an ML-DSA key, signed here by the fixture intermediate.
+	t.Run("ML-DSA key with ENCRYPT purpose", func(t *testing.T) {
+		f := newFixture(t, withPurposes(purposeSign, 0))
+		attKey, err := mldsa.GenerateKey(mldsa.MLDSA87())
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf := newLeaf(t, f.inter, attKey.Public(), withPurposes(purposeSign, 0).encode())
+		chain := []*x509.Certificate{leaf, f.inter.cert, f.root.cert}
+		_, err = Verify(chain, attKey.Public(), challenge, f.policy, nil, time.Now())
+		if err == nil || !strings.Contains(err.Error(), "includes ENCRYPT") {
+			t.Errorf("ML-DSA key attestation: %v, want an ENCRYPT refusal", err)
+		}
+	})
 }
 
 func TestVerifyPatchLevel(t *testing.T) {

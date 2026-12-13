@@ -80,6 +80,9 @@ type Service struct {
 	fingerprint   string
 	limits        *limiter // per client address
 	devices       *limiter // per device, for authenticated requests
+	refusalLog    *logSampler
+	handshakeLog  *logSampler
+	connLog       *logSampler
 	wifiIssuers   []*x509.Certificate
 	deviceIssuers []*x509.Certificate
 	attestation   *attest.Policy
@@ -123,9 +126,20 @@ func New(cfg *config.Config, st *store.Store, bao *openbao.Client, log *slog.Log
 	return &Service{
 		cfg: cfg, store: st, bao: bao, log: log, now: time.Now, fingerprint: fp,
 		limits: newLimiter(postBurst), devices: newLimiter(deviceBurst),
-		wifiIssuers: wifiIssuers, deviceIssuers: deviceIssuers,
+		refusalLog:   newLogSampler(sampleLimit, sampleWindow),
+		handshakeLog: newLogSampler(sampleLimit, sampleWindow),
+		connLog:      newLogSampler(sampleLimit, sampleWindow),
+		wifiIssuers:  wifiIssuers, deviceIssuers: deviceIssuers,
 		attestation: attPolicy, attestStatus: attStatus,
 	}, nil
+}
+
+// clockNow is the service's clock, time.Now for a service built without one.
+func (s *Service) clockNow() time.Time {
+	if s.now == nil {
+		return time.Now()
+	}
+	return s.now()
 }
 
 // RunAttestationStatus refreshes the optional revocation list until ctx
@@ -314,6 +328,9 @@ func checkIssued(signed *openbao.Signed, csr *x509.CertificateRequest, username,
 	if len(c.UnhandledCriticalExtensions) != 0 {
 		return fmt.Errorf("issued certificate has unhandled critical extensions %v", c.UnhandledCriticalExtensions)
 	}
+	if c.NotBefore.After(now.Add(5 * time.Minute)) {
+		return fmt.Errorf("issued certificate starts at %v, more than 5 minutes from now", c.NotBefore.UTC())
+	}
 	if !c.NotAfter.After(now) {
 		return errors.New("issued certificate is already expired")
 	}
@@ -430,6 +447,8 @@ func issueFailure(err error) error {
 		return fail(401, "credential_superseded", "client certificate was replaced; reconnect with the current one", nil)
 	case errors.Is(err, store.ErrTooManyCertificates):
 		return fail(429, "too_many_certificates", "too many certificates for this device", nil)
+	case errors.Is(err, store.ErrMLDSAKeyReused):
+		return fail(400, "bad_ml_dsa_key", "ML-DSA key was used before", nil)
 	}
 	return fail(500, "store_error", "internal error", err)
 }
@@ -455,6 +474,9 @@ func (s *Service) sign(ctx context.Context, p profile, dev store.Device, present
 	// example after a request body that took long to arrive.
 	if err := s.store.CheckIssue(ctx, dev.ID, p.kind, presented, s.now()); err != nil {
 		return nil, nil, issueFailure(err)
+	}
+	if err := s.checkMLDSAKeyUnused(ctx, mldsaKey); err != nil {
+		return nil, nil, err
 	}
 	req := openbao.SignRequest{
 		CSR:               string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr.Raw})),
@@ -507,6 +529,23 @@ func (s *Service) sign(ctx context.Context, p profile, dev store.Device, present
 	return append([]*x509.Certificate{signed.Certificate}, signed.Chain...), superseded, nil
 }
 
+// checkMLDSAKeyUnused refuses an ML-DSA key that any certificate has
+// had, so a reused key is turned away before OpenBao signs. The unique
+// index in the store still decides when two requests race.
+func (s *Service) checkMLDSAKeyUnused(ctx context.Context, mldsaKey []byte) error {
+	if len(mldsaKey) == 0 {
+		return nil
+	}
+	used, err := s.store.MLDSAKeyUsed(ctx, mldsaKey)
+	if err != nil {
+		return fail(500, "store_error", "internal error", err)
+	}
+	if used {
+		return issueFailure(store.ErrMLDSAKeyReused)
+	}
+	return nil
+}
+
 // revokeUnrecorded revokes a certificate that was issued but not handed
 // out. Failures are logged; the certificate isn't in the store, so the
 // log is the only record of it.
@@ -527,6 +566,11 @@ func (s *Service) revokeUnrecorded(ctx context.Context, mount, serial string) {
 // device credential with the ML-DSA key mldsaKey (nil for none). The CSR
 // and the key must have been checked already.
 func (s *Service) EnrollDevice(ctx context.Context, code string, csr *x509.CertificateRequest, mldsaKey []byte) (store.Device, []*x509.Certificate, error) {
+	// A reused ML-DSA key is refused before the code is used up; the
+	// handler has already checked the code (store.CheckCode).
+	if err := s.checkMLDSAKeyUnused(ctx, mldsaKey); err != nil {
+		return store.Device{}, nil, err
+	}
 	dev, err := s.store.UseCode(ctx, hashCode(code), newDeviceID(), s.now())
 	switch {
 	case errors.Is(err, store.ErrCodeInvalid):

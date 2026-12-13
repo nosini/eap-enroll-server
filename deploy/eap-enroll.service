@@ -21,6 +21,11 @@ StateDirectory=eap-enroll
 StateDirectoryMode=0700
 UMask=0077
 
+LimitCORE=0
+MemoryMax=512M
+TasksMax=256
+LimitNOFILE=4096
+
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes
@@ -36,7 +41,12 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectProc=invisible
 ProcSubset=pid
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# No AF_UNIX: the binary is built with CGO_ENABLED=0 (as in the README),
+# so name resolution needs no Unix sockets.
+RestrictAddressFamilies=AF_INET AF_INET6
+# The port must match "listen" in the configuration.
+SocketBindDeny=any
+SocketBindAllow=tcp:8443
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
