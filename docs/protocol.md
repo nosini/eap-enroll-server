@@ -1,9 +1,11 @@
 # Protocol
 
-The client's reference: how a phone gets its certificates. Everything is
-EST ([RFC 7030](https://www.rfc-editor.org/rfc/rfc7030), with the
+The client's reference: how a phone gets its certificates. The protocol is
+based on EST ([RFC 7030](https://www.rfc-editor.org/rfc/rfc7030), with the
 [RFC 8951](https://www.rfc-editor.org/rfc/rfc8951) clarifications) over
-HTTPS, with two labels:
+HTTPS, with custom extensions (Bearer one-time codes, Android key
+attestation, ML-DSA request signatures, and extra `wifi/` endpoints) so it
+is not drop-in compatible with generic EST clients. It uses two labels:
 
 - `device`: the device credential, a client certificate for this service
   only. Its key stays in the phone's keystore. A second keystore key, an

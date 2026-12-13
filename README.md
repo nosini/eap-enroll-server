@@ -1,11 +1,13 @@
 # eap-enroll-server
 
-An EST ([RFC 7030](https://www.rfc-editor.org/rfc/rfc7030)) enrollment
-service that issues EAP-TLS client certificates for Wi-Fi from an
-[OpenBao](https://openbao.org) PKI to phones, and lets them renew those
-certificates. The phones never hold an OpenBao credential: they enroll
-once with a one-time code from a QR code and authenticate renewals with a
-device credential whose key stays in their keystore.
+An EST-based ([RFC 7030](https://www.rfc-editor.org/rfc/rfc7030))
+enrollment service that issues EAP-TLS client certificates for Wi-Fi from
+an [OpenBao](https://openbao.org) PKI to phones, and lets them renew those
+certificates. The protocol builds on EST's endpoints and payloads rather
+than aiming for drop-in compatibility with generic EST clients. The phones
+never hold an OpenBao credential: they enroll once with a one-time code
+from a QR code and authenticate renewals with a device credential whose
+key stays in their keystore.
 
 - [docs/design.md](docs/design.md): trust model, checks, rate limits,
   logging.
