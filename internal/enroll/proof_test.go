@@ -279,8 +279,8 @@ func TestServerProtocols(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if srv.IdleTimeout != 30*time.Second {
-		t.Errorf("idle timeout %v", srv.IdleTimeout)
+	if srv.ReadHeaderTimeout != 30*time.Second || srv.IdleTimeout != 30*time.Second || srv.MaxHeaderBytes != 192<<10 {
+		t.Errorf("header timeout %v, idle timeout %v, header limit %d", srv.ReadHeaderTimeout, srv.IdleTimeout, srv.MaxHeaderBytes)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

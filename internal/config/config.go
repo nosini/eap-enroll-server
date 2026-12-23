@@ -125,6 +125,10 @@ type Config struct {
 	// ServerSLHDSA is optional; without it server/proof answers 404 and
 	// phones have nothing to pin.
 	ServerSLHDSA *ServerSLHDSA `json:"server_slh_dsa"`
+	// RequireSLHDSAKey is RequireMLDSAKey for SLH-DSA keys. It needs
+	// ServerSLHDSA: phones send SLH-DSA headers only to a service whose
+	// key they have pinned.
+	RequireSLHDSAKey bool `json:"require_slh_dsa_key"`
 }
 
 // WifiKeyCurveNames are the curves wifi_key_curves may name, strongest
@@ -337,6 +341,8 @@ func (c *Config) validate() error {
 		if c.WifiProfile == nil {
 			errs = append(errs, errors.New("server_slh_dsa requires wifi_profile"))
 		}
+	} else if c.RequireSLHDSAKey {
+		errs = append(errs, errors.New("require_slh_dsa_key requires server_slh_dsa"))
 	}
 	if a := c.KeyAttestation; a != nil {
 		file("key_attestation.roots_file", a.RootsFile, false)

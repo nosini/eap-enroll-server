@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/nosini/eap-enroll-server/internal/openbao"
+	"github.com/nosini/eap-enroll-server/internal/slhdsa"
 	"github.com/nosini/eap-enroll-server/internal/store"
 )
 
@@ -82,6 +83,8 @@ type signedReq struct {
 	key                  *mldsa.PrivateKey
 	newKey               *mldsa.PrivateKey
 	newKeyChain          string // ML-DSA-Key; keyChain(newKey) if empty
+	slhKey               *slhdsa.PrivateKey
+	newSLHKey            *slhdsa.PrivateKey
 	attestation          string // Key-Attestation
 	// sign, if set, replaces the message the signatures cover.
 	sign func(message []byte) []byte
@@ -184,16 +187,36 @@ func (c *phoneConn) send(q signedReq) result {
 		}
 		req.Header.Set("ML-DSA-Key", chain)
 	}
-	message := clientMessage(c.export("EXPORTER-eap-enroll-request-signature", 32), c.cert, q.body, q.method, estPrefix+q.path)
-	if q.sign != nil {
-		message = q.sign(message)
+	if q.newSLHKey != nil {
+		req.Header.Set("SLH-DSA-Key", base64.StdEncoding.EncodeToString(q.newSLHKey.Public()))
+	}
+	// Version 2 applies to the current credential's signatures if it has
+	// an SLH-DSA key, and to the new keys' if one of them is one.
+	message := func(v2 bool, purpose string) []byte {
+		var m []byte
+		if v2 {
+			m = clientMessageV2(purpose, c.export("EXPORTER-eap-enroll-signature-v2", 64), c.cert,
+				clientKeyHash(e.t, req.Header, q.path), q.body, q.method, estPrefix+q.path)
+		} else {
+			m = clientMessage(c.export("EXPORTER-eap-enroll-request-signature", 32), c.cert, q.body, q.method, estPrefix+q.path)
+		}
+		if q.sign != nil {
+			m = q.sign(m)
+		}
+		return m
 	}
 	signed := make(http.Header)
 	if q.key != nil {
-		signed.Set("ML-DSA-Signature", mldsaSign(e.t, q.key, message))
+		signed.Set("ML-DSA-Signature", mldsaSign(e.t, q.key, message(q.slhKey != nil, "request")))
+	}
+	if q.slhKey != nil {
+		signed.Set("SLH-DSA-Signature", slhSign(e.t, q.slhKey, message(true, "request")))
 	}
 	if q.newKey != nil {
-		signed.Set("ML-DSA-Key-Proof", mldsaSign(e.t, q.newKey, message))
+		signed.Set("ML-DSA-Key-Proof", mldsaSign(e.t, q.newKey, message(q.newSLHKey != nil, "new-key")))
+	}
+	if q.newSLHKey != nil {
+		signed.Set("SLH-DSA-Key-Proof", slhSign(e.t, q.newSLHKey, message(true, "new-key")))
 	}
 	maps.Copy(req.Header, signed)
 	if q.headers != nil {
@@ -471,10 +494,13 @@ func TestMLDSAAttestation(t *testing.T) {
 		func(pq *mldsa.PrivateKey, _ []byte) string { return keyChain(t, pq) }), 403, "attestation_refused")
 }
 
-// Two full chains and two signatures fit in the server's header limit.
+// Two full chains and all signatures fit in the server's header limit.
 func TestHeaderLimit(t *testing.T) {
 	size := base64.StdEncoding.EncodedLen
-	need := 2*maxChainHeader + 2*size(mldsa.MLDSA87SignatureSize)
+	need := 2*maxChainHeader + 2*size(mldsa.MLDSA87SignatureSize) + 2*size(slhdsa.SignatureSize) + size(slhdsa.PublicKeySize)
+	if need != 178152 { // docs/protocol.md, "Requests"
+		t.Errorf("binary headers may need %d bytes, the protocol says 178152", need)
+	}
 	if need+4<<10 > maxHeaderBytes {
 		t.Errorf("headers may need %d bytes, limit %d", need+4<<10, maxHeaderBytes)
 	}

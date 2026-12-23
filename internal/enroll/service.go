@@ -461,6 +461,8 @@ func issueFailure(err error) error {
 		return fail(429, "too_many_certificates", "too many certificates for this device", nil)
 	case errors.Is(err, store.ErrMLDSAKeyReused):
 		return fail(400, "bad_ml_dsa_key", "ML-DSA key was used before", nil)
+	case errors.Is(err, store.ErrSLHDSAKeyReused):
+		return fail(400, "bad_slh_dsa_key", "SLH-DSA key was used before", nil)
 	}
 	return fail(500, "store_error", "internal error", err)
 }
@@ -472,9 +474,8 @@ func issueFailure(err error) error {
 // followed by the CA chain, and for a renewal the unused credentials that
 // recording it superseded (store.AddCertificate).
 //
-// mldsaKey is a new device credential's ML-DSA key (DER
-// SubjectPublicKeyInfo), recorded with it; nil for none.
-func (s *Service) sign(ctx context.Context, p profile, dev store.Device, presented string, csr *x509.CertificateRequest, mldsaKey []byte) ([]*x509.Certificate, []string, error) {
+// keys are a new device credential's other keys, recorded with it.
+func (s *Service) sign(ctx context.Context, p profile, dev store.Device, presented string, csr *x509.CertificateRequest, keys credentialKeys) ([]*x509.Certificate, []string, error) {
 	name, err := s.bao.EnabledUser(ctx, dev.Username)
 	if errors.Is(err, openbao.ErrUserNotEnabled) {
 		return nil, nil, fail(403, "user_disabled", "user is not enabled", nil)
@@ -487,7 +488,7 @@ func (s *Service) sign(ctx context.Context, p profile, dev store.Device, present
 	if err := s.store.CheckIssue(ctx, dev.ID, p.kind, presented, s.now()); err != nil {
 		return nil, nil, issueFailure(err)
 	}
-	if err := s.checkMLDSAKeyUnused(ctx, mldsaKey); err != nil {
+	if err := s.checkKeysUnused(ctx, keys); err != nil {
 		return nil, nil, err
 	}
 	req := openbao.SignRequest{
@@ -530,7 +531,7 @@ func (s *Service) sign(ctx context.Context, p profile, dev store.Device, present
 	// away, so the database matches OpenBao.
 	superseded, err := s.store.AddCertificate(ctx, store.Certificate{
 		Serial: serial, Kind: p.kind, DeviceID: dev.ID,
-		Issued: s.now(), NotAfter: signed.Certificate.NotAfter, MLDSAKey: mldsaKey,
+		Issued: s.now(), NotAfter: signed.Certificate.NotAfter, MLDSAKey: keys.mldsa, SLHDSAKey: keys.slhdsa,
 	}, presented)
 	if err != nil {
 		s.revokeUnrecorded(ctx, p.mount, serial)
@@ -541,19 +542,28 @@ func (s *Service) sign(ctx context.Context, p profile, dev store.Device, present
 	return append([]*x509.Certificate{signed.Certificate}, signed.Chain...), superseded, nil
 }
 
-// checkMLDSAKeyUnused refuses an ML-DSA key that any certificate has
-// had, so a reused key is turned away before OpenBao signs. The unique
-// index in the store still decides when two requests race.
-func (s *Service) checkMLDSAKeyUnused(ctx context.Context, mldsaKey []byte) error {
-	if len(mldsaKey) == 0 {
-		return nil
-	}
-	used, err := s.store.MLDSAKeyUsed(ctx, mldsaKey)
-	if err != nil {
-		return fail(500, "store_error", "internal error", err)
-	}
-	if used {
-		return issueFailure(store.ErrMLDSAKeyReused)
+// checkKeysUnused refuses an ML-DSA or SLH-DSA key that any certificate
+// has had, so a reused key is turned away before OpenBao signs. The unique
+// indexes in the store still decide when two requests race.
+func (s *Service) checkKeysUnused(ctx context.Context, keys credentialKeys) error {
+	for _, k := range []struct {
+		key    []byte
+		used   func(context.Context, []byte) (bool, error)
+		reused error
+	}{
+		{keys.mldsa, s.store.MLDSAKeyUsed, store.ErrMLDSAKeyReused},
+		{keys.slhdsa, s.store.SLHDSAKeyUsed, store.ErrSLHDSAKeyReused},
+	} {
+		if len(k.key) == 0 {
+			continue
+		}
+		used, err := k.used(ctx, k.key)
+		if err != nil {
+			return fail(500, "store_error", "internal error", err)
+		}
+		if used {
+			return issueFailure(k.reused)
+		}
 	}
 	return nil
 }
@@ -575,12 +585,12 @@ func (s *Service) revokeUnrecorded(ctx context.Context, mount, serial string) {
 }
 
 // EnrollDevice consumes a one-time code, creates a device and issues its
-// device credential with the ML-DSA key mldsaKey (nil for none). The CSR
-// and the key must have been checked already.
-func (s *Service) EnrollDevice(ctx context.Context, code string, csr *x509.CertificateRequest, mldsaKey []byte) (store.Device, []*x509.Certificate, error) {
-	// A reused ML-DSA key is refused before the code is used up; the
+// device credential with the other keys in keys. The CSR and the keys must
+// have been checked already.
+func (s *Service) EnrollDevice(ctx context.Context, code string, csr *x509.CertificateRequest, keys credentialKeys) (store.Device, []*x509.Certificate, error) {
+	// A reused key is refused before the code is used up; the
 	// handler has already checked the code (store.CheckCode).
-	if err := s.checkMLDSAKeyUnused(ctx, mldsaKey); err != nil {
+	if err := s.checkKeysUnused(ctx, keys); err != nil {
 		return store.Device{}, nil, err
 	}
 	dev, err := s.store.UseCode(ctx, hashCode(code), newDeviceID(), s.now())
@@ -594,7 +604,7 @@ func (s *Service) EnrollDevice(ctx context.Context, code string, csr *x509.Certi
 	case err != nil:
 		return dev, nil, fail(500, "store_error", "internal error", err)
 	}
-	certs, _, err := s.sign(ctx, s.deviceProfile(), dev, "", csr, mldsaKey)
+	certs, _, err := s.sign(ctx, s.deviceProfile(), dev, "", csr, keys)
 	if err != nil {
 		if derr := s.store.DeleteDevice(context.WithoutCancel(ctx), dev.ID); derr != nil {
 			s.log.Error("store_error", "device", dev.ID, "error", derr.Error())
@@ -607,8 +617,8 @@ func (s *Service) EnrollDevice(ctx context.Context, code string, csr *x509.Certi
 // Authenticate maps a verified client certificate to an enabled device
 // and returns the credential's record. verified must come from
 // tls.ConnectionState.VerifiedChains, so the certificate chains to
-// device_ca_file. verify checks the request's ML-DSA signature with the
-// credential's key; it runs before anything is recorded or a superseded
+// device_ca_file. verify checks the request's signatures with the
+// credential's keys; it runs before anything is recorded or a superseded
 // credential is treated as reuse, so a forged EC key alone changes
 // nothing.
 func (s *Service) Authenticate(ctx context.Context, verified [][]*x509.Certificate, verify func(store.Certificate) error) (store.Device, store.Certificate, error) {
@@ -720,7 +730,7 @@ func (s *Service) credentialReuse(ctx context.Context, dev store.Device, cert st
 // EnrollWifi issues a Wi-Fi certificate to a device that authenticated
 // with the device credential presented.
 func (s *Service) EnrollWifi(ctx context.Context, dev store.Device, presented string, csr *x509.CertificateRequest) ([]*x509.Certificate, error) {
-	certs, _, err := s.sign(ctx, s.wifiProfile(), dev, presented, csr, nil)
+	certs, _, err := s.sign(ctx, s.wifiProfile(), dev, presented, csr, credentialKeys{})
 	return certs, err
 }
 
@@ -732,8 +742,8 @@ func (s *Service) EnrollWifi(ctx context.Context, dev store.Device, presented st
 // or someone else holds them. So a phone whose renewal answers got lost
 // can always renew again, and a copy of the credential can't keep an
 // unused renewal in reserve.
-func (s *Service) ReenrollDevice(ctx context.Context, dev store.Device, presented string, csr *x509.CertificateRequest, mldsaKey []byte) ([]*x509.Certificate, error) {
-	certs, unused, err := s.sign(ctx, s.deviceProfile(), dev, presented, csr, mldsaKey)
+func (s *Service) ReenrollDevice(ctx context.Context, dev store.Device, presented string, csr *x509.CertificateRequest, keys credentialKeys) ([]*x509.Certificate, error) {
+	certs, unused, err := s.sign(ctx, s.deviceProfile(), dev, presented, csr, keys)
 	if err != nil {
 		return nil, err
 	}

@@ -77,8 +77,10 @@ the phone's keystore and that only this service trusts.
   in the phone's TEE, recorded in the database with the credential, and
   every request made with the credential carries an ML-DSA signature
   bound to the TLS connection by an exporter value ([ML-DSA
-  keys](#ml-dsa-keys)). Using a credential takes both keys; someone who
-  can forge the EC key alone gets only 401 `bad_signature`.
+  keys](#ml-dsa-keys)). A third key, for SLH-DSA, signs them as well
+  ([SLH-DSA keys](#slh-dsa-keys)). Using a credential takes all the keys
+  it has; someone who can forge the EC key alone gets only 401
+  `bad_signature`.
 - With `server_slh_dsa`, the service proves itself to the phone with an
   SLH-DSA signature over each connection ([Server
   proof](#server-proof)). The TLS certificate alone rests on elliptic
@@ -169,7 +171,7 @@ Before anything is signed:
   `Content-Type` header. On `device/simpleenroll` the check runs after
   the code is known to be usable and before the body is read, so a
   wrong type uses up no code. On the two authenticated CSR POSTs it
-  runs once the request is fully authenticated (ML-DSA signature
+  runs once the request is fully authenticated (signatures
   verified, the device's rate limit charged, the user still enabled),
   so a wrong type never stands in for `bad_signature` and isn't
   charged to the client address.
@@ -401,16 +403,59 @@ Checks:
 - None of the ML-DSA checks uses up a one-time code: they run before it
   is used, like the attestation.
 
-The request headers grow to about 35–45 KB with two chains and two
-signatures; `MaxHeaderBytes` is 64 KiB, and each chain header is
-limited to 16 KiB.
-
 Composite ML-DSA signatures (one X.509 key and signature combining
 ML-DSA and ECDSA) were considered and not used: Android's TLS stack
 can't sign with them, KeyMint has no composite keys (the two halves
 would live in StrongBox and the TEE anyway), and Go's crypto/x509 and
 crypto/tls don't implement them. TLS client authentication with the EC
 key plus the exporter-bound ML-DSA signature already requires both.
+
+## SLH-DSA keys
+
+A device credential can have an SLH-DSA-SHA2-256f key next to the EC and
+ML-DSA keys, registered and stored the same way (`SLH-DSA-Key`, the raw
+64 bytes; `SLH-DSA-Key-Proof`; schema version 5). Forging a request then
+means breaking elliptic curves, module lattices and SHA-2. No Android
+Keystore has SLH-DSA, so it is a software key in the app, not attested: it
+adds to the other two and doesn't replace them.
+
+A credential with an SLH-DSA key signs the version 2 message with both
+keys, and so do the proofs in a request that registers one
+(docs/protocol.md has the exact bytes). What it adds to version 1:
+
+- the purpose, so a new key's proof can't pass as a request signature or
+  the reverse;
+- a hash of all new keys as sent, so each vouches for the others. This
+  ties the software key to the attested ML-DSA key. It is also why
+  `Key-Attestation` must be well-formed when it isn't required;
+- SHA-512 and a 64-byte exporter value.
+
+Checks, besides those for ML-DSA keys, which apply in the same way:
+
+- Which version applies follows from the stored credential (request
+  signatures) and from the presence of `SLH-DSA-Key` (proofs). The other
+  version is never tried, so there is no fallback to version 1 for a
+  credential with an SLH-DSA key.
+- ML-DSA is checked first, then SLH-DSA; both must be valid. The refusal
+  is 401 `bad_signature` for either. The log says which.
+- The registration headers are decoded before the signatures that cover
+  them. A malformed one is a 400 for that header, charged to the client
+  address like any failed authentication.
+- `require_slh_dsa_key` is independent of `require_ml_dsa_key`. It needs
+  `server_slh_dsa`, because the app sends SLH-DSA headers only to a
+  service whose key it has pinned: another one may not know them.
+
+The parameter set is 256f and not 256s: its signatures are 49,856 instead
+of 29,792 bytes, but signing is about ten times faster, on the phone with
+the connection open and on the server for anonymous clients.
+
+The signatures are in headers. The largest request, a renewal, has 174 KiB
+of them, so `MaxHeaderBytes` is 192 KiB; 512 connections can then hold 96
+MiB. The header timeout is 30 seconds, for phones with bad reception. A
+binary envelope in the body would be a third smaller, but would be a
+second request format and turn `wifi/profile` into a `POST`; the usual
+reason for one, proxies with small header limits, doesn't apply, because
+TLS has to end in this service.
 
 ## Server proof
 
@@ -537,7 +582,8 @@ and `<event>_refused` with a
 `device_disabled`, `credential_reuse`, `credential_superseded`,
 `rate_limited`, `too_many_certificates`, `bad_request`, `bad_csr`,
 `body_too_large`, `bad_attestation`, `attestation_refused`,
-`bad_ml_dsa_key`, `bad_signature`, `ml_dsa_key_required`,
+`bad_ml_dsa_key`, `bad_slh_dsa_key`, `bad_signature`,
+`ml_dsa_key_required`, `slh_dsa_key_required`,
 `bad_path`, `busy`,
 `attestation_status_unavailable`, `unknown_serial`, `revoked_serial`,
 `expired_serial`, `openbao_error`, `openbao_wrong_certificate`,
@@ -558,10 +604,11 @@ Successful device enrollments also log the attestation security level,
 verified-boot state, device lock state, verified boot key, attestation
 version, OS version and patch levels, and `ml_dsa_key`: the SHA-256 of
 the new ML-DSA key's SubjectPublicKeyInfo (`false` without one), with
-its attestation and KeyMint security levels.
+its attestation and KeyMint security levels, and `slh_dsa_key`: the
+SHA-256 of the raw SLH-DSA key (`false` without one).
 
 Never logged: codes or their hashes, CSRs, certificates, key attestation
-chains, ML-DSA keys and signatures, tokens, AppRole IDs,
+chains, ML-DSA and SLH-DSA keys and signatures, tokens, AppRole IDs,
 OpenBao response bodies (only status and OpenBao's error strings).
 
 ## Storage
