@@ -538,6 +538,8 @@ codes are deleted at start and hourly; disabled devices only by
   directly) and the OpenBao API (a few JSON calls; the official client
   library would add many modules).
 - `modernc.org/sqlite`: SQLite without cgo, so the binary stays static.
+- `github.com/cloudflare/circl`: SLH-DSA, which the standard library
+  doesn't have, also without cgo. Only `internal/slhdsa` uses it.
 
 ## Lifetimes
 

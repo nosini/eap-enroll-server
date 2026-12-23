@@ -23,6 +23,7 @@ import (
 	"github.com/nosini/eap-enroll-server/internal/config"
 	"github.com/nosini/eap-enroll-server/internal/enroll"
 	"github.com/nosini/eap-enroll-server/internal/openbao"
+	"github.com/nosini/eap-enroll-server/internal/slhdsa"
 	"github.com/nosini/eap-enroll-server/internal/store"
 )
 
@@ -32,6 +33,7 @@ const usage = `usage:
   eap-enroll devices -config FILE
   eap-enroll disable -config FILE DEVICE_ID
   eap-enroll prune -config FILE
+  eap-enroll server-key [-new] FILE
 `
 
 func main() {
@@ -51,6 +53,8 @@ func main() {
 		err = disable(os.Args[2:])
 	case "prune":
 		err = prune(os.Args[2:])
+	case "server-key":
+		err = serverKey(os.Args[2:], os.Stdout)
 	case "-h", "-help", "--help", "help":
 		fmt.Print(usage)
 		return
@@ -274,5 +278,37 @@ func prune(args []string) error {
 		fmt.Fprintf(os.Stderr, "Kept device %s (%s, %s): it still has certificates that aren't revoked; "+
 			"run disable %s again.\n", d.ID, d.Username, d.Label, d.ID)
 	}
+	return nil
+}
+
+// serverKey prints the fingerprint of an SLH-DSA key file, after creating
+// it with -new. It needs no configuration, so a standby key can be made
+// on another machine.
+func serverKey(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("server-key", flag.ContinueOnError)
+	create := fs.Bool("new", false, "create FILE with a new key")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("server-key needs one key file")
+	}
+	path := fs.Arg(0)
+	if *create {
+		k, err := slhdsa.Generate()
+		if err != nil {
+			return err
+		}
+		if err := slhdsa.CreateFile(path, k); err != nil {
+			return err
+		}
+	}
+	// Read back also after creating it: the fingerprint is then that of
+	// the file.
+	k, err := slhdsa.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(out, slhdsa.Fingerprint(k.Public()))
 	return nil
 }

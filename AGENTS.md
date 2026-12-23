@@ -29,7 +29,8 @@
 - Go, one module, licence MPL-2.0. Build with Go >= 1.27.3 (crypto/x509
   security fixes).
 - Standard library first. Each extra dependency needs a reason in
-  `docs/design.md`; currently only `modernc.org/sqlite` (pure Go, no cgo).
+  `docs/design.md`; currently only `modernc.org/sqlite` and
+  `github.com/cloudflare/circl` (both pure Go, no cgo).
 - Security-relevant behaviour (what is checked, what is logged, what is
   never logged) is documented in `docs/design.md` and covered by tests.
 - Checks before handing over: `gofmt -l .` prints nothing, `go vet ./...`
