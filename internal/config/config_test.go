@@ -433,7 +433,7 @@ func TestMetricsListen(t *testing.T) {
 			t.Errorf("%q: %v", addr, err)
 		}
 	}
-	for _, addr := range []string{":9400", "0.0.0.0:9400", "[::]:9400", "localhost:9400", "192.0.2.1:9400", "127.0.0.1:0", "127.0.0.1:65536", "[::1%lo]:9400"} {
+	for _, addr := range []string{":9400", "0.0.0.0:9400", "[::]:9400", "localhost:9400", "192.0.2.1:9400", "127.0.0.1:0", "127.0.0.1:65536", "[::1%lo]:9400", "[::ffff:127.0.0.1]:9400"} {
 		v["metrics_listen"] = addr
 		if _, err := Load(write(t, dir, v)); err == nil || !strings.Contains(err.Error(), "metrics_listen") {
 			t.Errorf("accepted %q: %v", addr, err)

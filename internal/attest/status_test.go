@@ -37,6 +37,9 @@ func TestNewStatusList(t *testing.T) {
 }
 
 func TestStatusListRefresh(t *testing.T) {
+	if (*StatusList)(nil).LastSuccess() != 0 {
+		t.Fatal("absent list reports a refresh")
+	}
 	status := http.StatusOK
 	body := `{"entries":{"00AB":{"status":"REVOKED"},"cd":{"status":"SUSPENDED"},"ef":{"status":"VALID"}}}`
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

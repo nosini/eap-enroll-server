@@ -138,3 +138,58 @@ tests:
           - exp_labels: {instance: test, severity: warning}
             exp_annotations:
               summary: 'Check the enrollment database on test'
+
+  # Extra target labels must survive aggregation. The two signals can
+  # overlap or take turns without creating another alert or restarting for.
+  - interval: 1m
+    input_series:
+      - series: 'eap_enroll_store_refresh_success{job="eap-enroll",instance="test",site="west"}'
+        values: '0x6'
+      - series: 'eap_enroll_requests_total{job="eap-enroll",instance="test",site="west",operation="enroll_wifi",result="store_error"}'
+        values: '0 2x5'
+      - series: 'eap_enroll_server_proofs_in_flight{job="eap-enroll",instance="test",site="west"}'
+        values: '2 2 0 0 0 0 2 2'
+      - series: 'eap_enroll_requests_total{job="eap-enroll",instance="test",site="west",operation="server_proof",result="busy"}'
+        values: '0 0+1x6'
+      - series: 'eap_enroll_requests_total{job="eap-enroll",instance="test",site="west",operation="server_proof",result="rate_limited"}'
+        values: '0+12x6'
+    alert_rule_test:
+      - alertname: EapEnrollStoreErrors
+        eval_time: 4m
+        exp_alerts:
+          - exp_labels: {job: eap-enroll, instance: test, site: west, severity: warning}
+            exp_annotations:
+              summary: 'Check the enrollment database on test'
+      - alertname: EapEnrollProofSaturation
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: {job: eap-enroll, instance: test, site: west, severity: warning}
+            exp_annotations:
+              summary: 'Server proof signing at capacity on test'
+      - alertname: EapEnrollRateLimited
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: {job: eap-enroll, instance: test, site: west, severity: warning}
+            exp_annotations:
+              summary: 'Sustained enrollment rate limiting on test'
+
+  - interval: 30s
+    input_series:
+      # Evaluation at 1m runs before the third scrape.
+      - series: 'eap_enroll_openbao_requests_total{instance="test",operation="sign",result="error"}'
+        values: '0 1 _ 1 1'
+      - series: 'eap_enroll_attestation_last_success_timestamp_seconds{instance="test"}'
+        values: '0x20'
+    alert_rule_test:
+      - alertname: EapEnrollOpenBaoErrors
+        eval_time: 1m
+        exp_alerts: []
+      - alertname: EapEnrollAttestationStale
+        eval_time: 9m
+        exp_alerts: []
+      - alertname: EapEnrollAttestationStale
+        eval_time: 10m
+        exp_alerts:
+          - exp_labels: {instance: test, severity: warning}
+            exp_annotations:
+              summary: 'Attestation list missing or older than a day on test'

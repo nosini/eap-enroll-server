@@ -24,9 +24,14 @@ groups:
           summary: 'Check outstanding certificate revocations on {{ $labels.instance }}'
 
       - alert: EapEnrollOpenBaoErrors
+        # With only two samples, increase can extrapolate one failure to two.
+        # Wait for a third sample except for revocations and CRL rotations.
         # A failed revocation can involve a certificate the store never recorded.
         expr: |
-          (increase(eap_enroll_openbao_requests_total{result="error"}[15m]) >= 2)
+          (
+            increase(eap_enroll_openbao_requests_total{result="error"}[15m]) >= 2
+            and count_over_time(eap_enroll_openbao_requests_total{result="error"}[15m]) >= 3
+          )
           or (increase(eap_enroll_openbao_requests_total{operation=~"revoke|rotate_crl",result="error"}[15m]) > 0)
         labels: {severity: warning}
         annotations:
@@ -35,7 +40,7 @@ groups:
       - alert: EapEnrollStoreErrors
         expr: |
           (eap_enroll_store_refresh_success == 0)
-          or sum by (job, instance) (increase(eap_enroll_requests_total{result="store_error"}[15m])) >= 2
+          or sum without (operation, result) (increase(eap_enroll_requests_total{result="store_error"}[15m])) >= 2
         for: 2m
         labels: {severity: warning}
         annotations:
@@ -66,7 +71,7 @@ groups:
           summary: 'Enrollment connections near capacity or repeatedly refused on {{ $labels.instance }}'
 
       - alert: EapEnrollRateLimited
-        expr: sum by (job, instance) (increase(eap_enroll_requests_total{result="rate_limited"}[2m])) >= 10
+        expr: sum without (operation, result) (increase(eap_enroll_requests_total{result="rate_limited"}[2m])) >= 10
         for: 5m
         labels: {severity: warning}
         annotations:
@@ -75,7 +80,7 @@ groups:
       - alert: EapEnrollProofSaturation
         expr: |
           (eap_enroll_server_proofs_in_flight >= 2)
-          or (sum by (job, instance) (increase(eap_enroll_requests_total{result="busy"}[2m])) > 0)
+          or (sum without (operation, result) (increase(eap_enroll_requests_total{result="busy"}[2m])) > 0)
         for: 5m
         labels: {severity: warning}
         annotations:

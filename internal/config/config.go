@@ -274,8 +274,9 @@ func (c *Config) validate() error {
 	need("listen", c.Listen)
 	if c.MetricsListen != "" {
 		addr, err := netip.ParseAddrPort(c.MetricsListen)
-		if err != nil || !addr.Addr().IsLoopback() || addr.Addr().Zone() != "" || addr.Port() == 0 {
-			errs = append(errs, errors.New("metrics_listen must be a loopback IP address and nonzero port"))
+		ip := addr.Addr()
+		if err != nil || !ip.IsLoopback() || ip.Is4In6() || ip.Zone() != "" || addr.Port() == 0 {
+			errs = append(errs, errors.New("metrics_listen requires a native IPv4 or IPv6 loopback address without a zone and a nonzero port"))
 		}
 	}
 	need("database", c.Database)

@@ -5,12 +5,15 @@
 package enroll
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -163,17 +166,25 @@ func (s *Service) serveMetrics(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(&b, "eap_enroll_openbao_requests_total{operation=%q,result=\"success\"} %d\n", name, success)
 		fmt.Fprintf(&b, "eap_enroll_openbao_requests_total{operation=%q,result=\"error\"} %d\n", name, failure)
 	})
-	// Build in memory so a slow reader never holds the counters' lock.
+	// Keep sorting and formatting off the request path.
 	m.mu.Lock()
-	family("requests_total", "counter", "Enrollment handler successes and refusals before log sampling.")
-	for k, n := range m.requests {
-		fmt.Fprintf(&b, "eap_enroll_requests_total{operation=%q,result=%q} %d\n", k.operation, k.result, n)
-	}
-	family("authenticated_requests_total", "counter", "Requests passing device authentication by negotiated TLS group.")
-	for group, n := range m.exchanges {
-		fmt.Fprintf(&b, "eap_enroll_authenticated_requests_total{group=%q} %d\n", group, n)
-	}
+	requests, exchanges := maps.Clone(m.requests), maps.Clone(m.exchanges)
 	m.mu.Unlock()
+	if len(requests) > 0 {
+		family("requests_total", "counter", "Enrollment handler successes and refusals before log sampling.")
+		keys := slices.SortedFunc(maps.Keys(requests), func(a, b outcome) int {
+			return cmp.Or(cmp.Compare(a.operation, b.operation), cmp.Compare(a.result, b.result))
+		})
+		for _, k := range keys {
+			fmt.Fprintf(&b, "eap_enroll_requests_total{operation=%q,result=%q} %d\n", k.operation, k.result, requests[k])
+		}
+	}
+	if len(exchanges) > 0 {
+		family("authenticated_requests_total", "counter", "Requests passing device authentication by negotiated TLS group.")
+		for _, group := range slices.Sorted(maps.Keys(exchanges)) {
+			fmt.Fprintf(&b, "eap_enroll_authenticated_requests_total{group=%q} %d\n", group, exchanges[group])
+		}
+	}
 	snapshot := m.snapshot.Load()
 	up := 0
 	if snapshot != nil {

@@ -637,8 +637,9 @@ OpenBao response bodies (only status and OpenBao's error strings).
 ## Metrics
 
 Only `serve` opens `metrics_listen`, and only when configured. It accepts a
-literal loopback IP and a nonzero port. An invalid address or a failed
-bind fails startup. This separate HTTP listener serves only
+literal loopback IP and a nonzero port. IPv4-mapped IPv6 addresses and
+zone identifiers are refused. An invalid address or a failed bind fails
+startup. This separate HTTP listener serves only
 `GET /metrics` without a query. It has its own connection limits (8 per
 client address, 16 total), five-second read and write timeouts and no
 access log. It logs its address at startup. The enrollment listener never
@@ -663,7 +664,10 @@ times still reveal activity, especially on a small installation.
   signing, revocation and CRL rotation operations by final success or
   error. A retry belongs to the same operation. A disabled or missing
   user is a successful lookup. A parsed certificate can still fail the
-  service's own checks (`openbao_wrong_certificate`).
+  service's own checks (`openbao_wrong_certificate`). The example alert
+  waits for three samples before checking for repeated failures, since
+  Prometheus can extrapolate a single failure to two at startup. A single
+  revocation or CRL rotation failure can trigger the alert immediately.
 - `credential_reuse_total` counts detections even if disabling fails.
   An older open connection refused with `credential_superseded` does
   not count. `last_security_event_timestamp_seconds{event}` records the

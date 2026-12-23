@@ -6,9 +6,12 @@ package openbao
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -105,6 +108,11 @@ func TestTokenRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("after Close", 2, "t1", "t2")
+	// The successful retry after the first 403 counts once. Revoking
+	// AppRole tokens is separate from revoking certificates.
+	checkOperations(t, c, map[string][2]uint64{
+		"login": {2, 0}, "user_lookup": {2, 1}, "revoke": {}, "rotate_crl": {}, "sign": {},
+	})
 }
 
 func TestNewRequiresHTTPS(t *testing.T) {
@@ -360,4 +368,49 @@ func TestCloseDoesNotWaitForOldRevoke(t *testing.T) {
 	if err := c.wait(ctx); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Each pair holds successes and failures, in RangeOperations order.
+func checkOperations(t *testing.T, c *Client, want map[string][2]uint64) {
+	t.Helper()
+	got := make(map[string][2]uint64)
+	c.RangeOperations(func(name string, success, failure uint64) {
+		if _, exists := got[name]; exists {
+			t.Errorf("duplicate operation %q", name)
+		}
+		got[name] = [2]uint64{success, failure}
+	})
+	if !maps.Equal(got, want) {
+		t.Errorf("operations %v, want %v", got, want)
+	}
+}
+
+func TestRangeOperations(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/auth/approle/login", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"auth":{"client_token":%q,"lease_duration":1200}}`, rand.Text())
+	})
+	mux.HandleFunc("GET /v1/kv/data/groups", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"data":{"data":{"alice":"disabled"}}}`)
+	})
+	mux.HandleFunc("POST /v1/pki/revoke", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	mux.HandleFunc("GET /v1/pki/crl/rotate", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
+	srv := httptest.NewTLSServer(mux)
+	defer srv.Close()
+	c := newTestClient(t, srv)
+	for _, user := range []string{"alice", "missing"} {
+		if _, err := c.EnabledUser(t.Context(), user); !errors.Is(err, ErrUserNotEnabled) {
+			t.Fatalf("lookup: %v", err)
+		}
+	}
+	if err := c.Revoke(t.Context(), "pki", "ab12"); err != nil {
+		t.Fatal(err)
+	}
+	var response *Error
+	if err := c.RotateCRL(t.Context(), "pki"); !errors.As(err, &response) || response.Status != http.StatusServiceUnavailable {
+		t.Fatalf("rotation: %v", err)
+	}
+	checkOperations(t, c, map[string][2]uint64{
+		"login": {1, 0}, "user_lookup": {2, 0}, "revoke": {1, 0}, "rotate_crl": {0, 1}, "sign": {},
+	})
 }

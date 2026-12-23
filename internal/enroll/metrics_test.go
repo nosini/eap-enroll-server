@@ -36,6 +36,34 @@ func scrape(t *testing.T, s *Service, want ...string) string {
 	return body
 }
 
+func TestMetricsFamilies(t *testing.T) {
+	s := newEnv(t).svc
+	if strings.Contains(scrape(t, s), "eap_enroll_authenticated_requests_total") {
+		t.Error("empty exchange family")
+	}
+	s.metrics.requests = nil
+	if strings.Contains(scrape(t, s), "eap_enroll_requests_total") {
+		t.Error("empty request family")
+	}
+	s.metrics.request("server_proof", "success")
+	s.metrics.request("server_proof", "busy")
+	s.metrics.request("enroll_wifi", "success")
+	s.metrics.exchange("CurveP521")
+	s.metrics.exchange("CurveP384")
+	body := scrape(t, s)
+	for _, block := range []string{
+		`eap_enroll_requests_total{operation="enroll_wifi",result="success"} 1
+eap_enroll_requests_total{operation="server_proof",result="busy"} 1
+eap_enroll_requests_total{operation="server_proof",result="success"} 1`,
+		`eap_enroll_authenticated_requests_total{group="CurveP384"} 1
+eap_enroll_authenticated_requests_total{group="CurveP521"} 1`,
+	} {
+		if !strings.Contains(body, block) {
+			t.Errorf("missing ordered samples %s", block)
+		}
+	}
+}
+
 func TestMetrics(t *testing.T) {
 	e, _ := newProofEnv(t, nil)
 	s := e.svc

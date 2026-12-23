@@ -287,8 +287,12 @@ func (l *StatusList) Check(chain []*x509.Certificate, now time.Time) error {
 	return nil
 }
 
-// LastSuccess returns the last successful refresh, or zero before the first.
+// LastSuccess returns the Unix time of the last successful refresh.
+// It returns zero without a list or before the first successful fetch.
 func (l *StatusList) LastSuccess() int64 {
+	if l == nil {
+		return 0
+	}
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	if !l.loaded {
