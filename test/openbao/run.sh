@@ -1,5 +1,7 @@
 #!/bin/bash
 # End-to-end test of eap-enroll against the dev OpenBao from setup.sh.
+# ok and bad always succeed, so "A && ok || bad" is a plain if-then-else:
+# shellcheck disable=SC2015
 set -uo pipefail
 D=$PWD
 export PATH=$D/bin:$PATH
@@ -11,6 +13,9 @@ rm -f state/enroll.db*
 fails=0
 ok() { echo "ok   $*"; }
 bad() { echo "FAIL $*"; fails=$((fails + 1)); }
+# grep -q on a pipe, but reading all of it: grep -q exits at the first match,
+# and pipefail then turns the writer's SIGPIPE into "no match".
+matches() { local input; input=$(cat); grep -q "$@" <<<"$input"; }
 check() { # description expected actual
   if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: expected $2, got $3"; fi
 }
@@ -43,7 +48,7 @@ field() { openssl x509 -in "$W/$1.leaf.pem" -noout "${@:2}" 2>/dev/null; }
 
 # cacerts
 check "wifi/cacerts" 200 "$(est cacerts wifi/cacerts -X GET)"
-base64 -d "$W/cacerts.out" | openssl pkcs7 -inform DER -print_certs -noout | grep -q "Test EAP CA" \
+base64 -d "$W/cacerts.out" | openssl pkcs7 -inform DER -print_certs -noout | matches "Test EAP CA" \
   && ok "wifi/cacerts holds the EAP CA" || bad "wifi/cacerts content"
 
 # Code and setup URI.
@@ -66,7 +71,7 @@ certs dev
 check "device cert CN" "subject=CN=alice" "$(field dev -subject -nameopt RFC2253)"
 DEVID=$(field dev -ext subjectAltName | grep -o 'urn:uuid:[0-9a-f-]*' | cut -d: -f3)
 [ -n "$DEVID" ] && ok "device URI SAN $DEVID" || bad "no device URI SAN"
-field dev -ext extendedKeyUsage | grep -q 'TLS Web Client Authentication' && ! field dev -ext extendedKeyUsage | grep -q Server \
+field dev -ext extendedKeyUsage | matches 'TLS Web Client Authentication' && ! field dev -ext extendedKeyUsage | matches Server \
   && ok "device cert client auth only" || bad "device cert EKU"
 check "code reuse" 401 "$(est reuse device/simpleenroll -H "Authorization: Bearer $CODE" --data-binary @"$W/dev.csr")"
 
@@ -75,7 +80,7 @@ csr wifi secp521r1
 check "wifi/simpleenroll" 200 "$(est wifi wifi/simpleenroll --cert "$W/dev.pem" --key "$W/dev.key" --data-binary @"$W/wifi.csr")"
 certs wifi
 check "wifi cert CN" "subject=CN=alice" "$(field wifi -subject -nameopt RFC2253)"
-field wifi -ext subjectAltName | grep -q . && bad "wifi cert has SANs: $(field wifi -ext subjectAltName)" || ok "wifi cert has no SANs"
+field wifi -ext subjectAltName | matches . && bad "wifi cert has SANs: $(field wifi -ext subjectAltName)" || ok "wifi cert has no SANs"
 openssl verify -CAfile pki/root.pem -untrusted pki/pki-radius.pem "$W/wifi.leaf.pem" >/dev/null && ok "wifi cert chains to the EAP CA" || bad "wifi chain"
 DAYS=$(( ($(date -d "$(field wifi -enddate | cut -d= -f2)" +%s) - $(date +%s)) / 86400 ))
 case $DAYS in 59|60) ok "wifi lifetime $DAYS days";; *) bad "wifi lifetime $DAYS days";; esac
@@ -91,7 +96,7 @@ check "wifi cert as client cert" 000 "$(est wificlient wifi/simpleenroll --cert 
 csr dev2 secp384r1
 check "device/simplereenroll P-384" 200 "$(est dev2 device/simplereenroll --cert "$W/dev.pem" --key "$W/dev.key" --data-binary @"$W/dev2.csr")"
 certs dev2
-field dev2 -ext subjectAltName | grep -q "urn:uuid:$DEVID" && ok "renewed credential keeps the device ID" || bad "renewed URI"
+field dev2 -ext subjectAltName | matches "urn:uuid:$DEVID" && ok "renewed credential keeps the device ID" || bad "renewed URI"
 
 # Profile, with the new credential; that retires the old one.
 check "wifi/profile" 200 "$(est profile wifi/profile -X GET --cert "$W/dev2.pem" --key "$W/dev2.key")"
@@ -103,9 +108,9 @@ check "second wifi/simpleenroll" 200 "$(est wifi2 wifi/simpleenroll --cert "$W/d
 certs wifi2
 check "wifi/confirm" 204 "$(est confirm wifi/confirm --cert "$W/dev2.pem" --key "$W/dev2.key" -H 'Content-Type: text/plain' --data-binary "$(field wifi2 -serial | cut -d= -f2)")"
 curl -s --cacert baotls/vault-ca.pem https://127.0.0.1:8200/v1/pki-radius/crl/pem >"$W/radius1.crl"
-openssl crl -in "$W/radius1.crl" -noout -text | tr -d ' :' | grep -qi "SerialNumber$(field wifi -serial | cut -d= -f2)" \
+openssl crl -in "$W/radius1.crl" -noout -text | tr -d ' :' | matches -i "SerialNumber$(field wifi -serial | cut -d= -f2)" \
   && ok "confirmed: first wifi cert on the CRL" || bad "first wifi cert not on CRL after confirm"
-openssl crl -in "$W/radius1.crl" -noout -text | tr -d ' :' | grep -qi "SerialNumber$(field wifi2 -serial | cut -d= -f2)" \
+openssl crl -in "$W/radius1.crl" -noout -text | tr -d ' :' | matches -i "SerialNumber$(field wifi2 -serial | cut -d= -f2)" \
   && bad "confirmed cert itself revoked" || ok "confirmed cert not revoked"
 
 # Policy: what the AppRole may and may not do, with its own token.
@@ -168,7 +173,7 @@ check "disable exit" 0 $?
 check "wifi after disable" 403 "$(est after wifi/simpleenroll --cert "$W/dev2.pem" --key "$W/dev2.key" --data-binary @"$W/wifi.csr")"
 curl -s --cacert baotls/vault-ca.pem https://127.0.0.1:8200/v1/pki-radius/crl/pem >"$W/radius.crl"
 SERIAL=$(field wifi2 -serial | cut -d= -f2)
-openssl crl -in "$W/radius.crl" -noout -text | tr -d ' :' | grep -qi "SerialNumber$SERIAL" \
+openssl crl -in "$W/radius.crl" -noout -text | tr -d ' :' | matches -i "SerialNumber$SERIAL" \
   && ok "wifi cert on the pki-radius CRL" || bad "wifi serial $SERIAL not on CRL"
 curl -s --cacert baotls/vault-ca.pem https://127.0.0.1:8200/v1/pki-enroll/crl/pem >"$W/enroll.crl"
 check "device CRL entries" 2 "$(openssl crl -in "$W/enroll.crl" -noout -text | grep -c 'Serial Number')"
@@ -190,7 +195,7 @@ sleep 1.1
 check "reuse: old credential" 403 "$(est r1old wifi/profile -X GET --cert "$W/r1.pem" --key "$W/r1.key")"
 check "reuse: new credential after reuse" 403 "$(est r2late wifi/profile -X GET --cert "$W/r2.pem" --key "$W/r2.key")"
 curl -s --cacert baotls/vault-ca.pem https://127.0.0.1:8200/v1/pki-enroll/crl/pem >"$W/enroll2.crl"
-openssl crl -in "$W/enroll2.crl" -noout -text | tr -d ' :' | grep -qi "SerialNumber$(field r2 -serial | cut -d= -f2)" \
+openssl crl -in "$W/enroll2.crl" -noout -text | tr -d ' :' | matches -i "SerialNumber$(field r2 -serial | cut -d= -f2)" \
   && ok "reuse: new credential on the CRL" || bad "reuse: new credential not on the CRL"
 grep -q '"msg":"credential_reuse"' state/serve.log && ok "reuse: logged" || bad "reuse: not logged"
 
