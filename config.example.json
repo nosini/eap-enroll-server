@@ -1,5 +1,6 @@
 {
   "listen": ":8443",
+  "metrics_listen": "",
   "public_url": "https://enroll.example.org:8443",
   "tls_cert_file": "/etc/eap-enroll/tls/fullchain.pem",
   "tls_key_file": "/etc/eap-enroll/tls/key.pem",

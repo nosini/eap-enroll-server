@@ -1001,3 +1001,27 @@ func testSLHDSAKeys(t *testing.T, s *Store, serial string) {
 		}
 	}
 }
+
+func TestMetrics(t *testing.T) {
+	s := newTestStore(t)
+	now := time.Unix(100, 0)
+	_, err := s.db.Exec(`
+ INSERT INTO devices VALUES ('a','alice','phone',1,NULL),('b','bob','tablet',1,80);
+ INSERT INTO certificates(serial,kind,device_id,issued,not_after,revoked,superseded,mldsa_key,slhdsa_key) VALUES
+ ('1','device','a',1,101,NULL,NULL,x'01',x'02'),
+ ('2','device','a',1,101,NULL,NULL,x'03',NULL),
+ ('3','device','a',1,101,NULL,90,NULL,NULL),
+ ('4','device','a',1,100,NULL,NULL,NULL,NULL),
+ ('5','wifi','a',1,101,NULL,NULL,NULL,NULL),
+ ('6','wifi','b',1,101,NULL,NULL,NULL,NULL),
+ ('7','device','b',1,101,NULL,90,x'04',x'05'),
+ ('8','wifi','b',1,101,90,NULL,NULL,NULL),
+ ('9','wifi','b',1,100,NULL,NULL,NULL,NULL)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Metrics{Enabled: 1, Disabled: 1, Active: 2, MLDSA: 2, SLHDSA: 1, PendingRevocations: 3}
+	if got, err := s.Metrics(t.Context(), now); err != nil || got != want {
+		t.Fatalf("metrics %+v, %v, want %+v", got, err, want)
+	}
+}

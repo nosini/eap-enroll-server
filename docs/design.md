@@ -634,6 +634,65 @@ Never logged: codes or their hashes, CSRs, certificates, key attestation
 chains, ML-DSA and SLH-DSA keys and signatures, tokens, AppRole IDs,
 OpenBao response bodies (only status and OpenBao's error strings).
 
+## Metrics
+
+Only `serve` opens `metrics_listen`, and only when configured. It accepts a
+literal loopback IP and a nonzero port. An invalid address or a failed
+bind fails startup. This separate HTTP listener serves only
+`GET /metrics` without a query. It has its own connection limits (8 per
+client address, 16 total), five-second read and write timeouts and no
+access log. It logs its address at startup. The enrollment listener never
+serves metrics. Scrapes read memory only and neither authenticate a device
+nor contact OpenBao or the attestation service.
+
+The service writes Prometheus text format 0.0.4 with the standard library.
+All names start with `eap_enroll_`. The labels come from fixed operation
+names, results, TLS groups, key algorithms, events and device states.
+There are no paths, error strings, usernames, device IDs, addresses,
+serials, fingerprints, secrets or per-device series. Counts and incident
+times still reveal activity, especially on a small installation.
+
+- `requests_total{operation,result}` counts the outcomes of EST handlers
+  before log sampling. The operation is the audit event, including
+  `request` for checks before routing. Results are `success` or the audit
+  refusal reason. Routing errors, TLS failures and canceled proofs with
+  no decision are outside this count. `authenticated_requests_total{group}`
+  counts requests that passed device authentication, even when a later
+  check refuses them. Anonymous monitoring traffic cannot influence it.
+- `openbao_requests_total{operation,result}` counts login, user lookup,
+  signing, revocation and CRL rotation operations by final success or
+  error. A retry belongs to the same operation. A disabled or missing
+  user is a successful lookup. A parsed certificate can still fail the
+  service's own checks (`openbao_wrong_certificate`).
+- `credential_reuse_total` counts detections even if disabling fails.
+  An older open connection refused with `credential_superseded` does
+  not count. `last_security_event_timestamp_seconds{event}` records the
+  latest reuse and unexpected certificate separately, zero before each
+  first event. The example critical alert stays active for 15 minutes
+  from the event. Process counters and event times reset on restart and
+  exclude separate admin commands. The journal keeps the audit history.
+- `attestation_last_success_timestamp_seconds` is absent without
+  attestation and zero until a successful fetch. A failed fetch keeps
+  the last success time. The example warns after a day without a fresh
+  list or ten minutes with no list.
+- `connections` and `connection_refusals_total` cover the enrollment
+  listener. `server_proofs_in_flight` counts occupied signing slots when
+  server proofs are configured. `tls_reload_failures_total` counts
+  file checks and reloads that fail. Both log `tls_reload_failed` and
+  keep the cached certificate.
+- At startup and once a minute a single SQLite query counts
+  `devices{status}` by local enabled or disabled state.
+  `active_credentials` and `credentials_with_key{algorithm}` count
+  unexpired, unrevoked, unsuperseded device credentials of enabled
+  devices, including unused renewals. A credential can have both keys.
+  `pending_revocations` counts unexpired, unrevoked certificates of
+  disabled devices and superseded credentials, once each. The database
+  does not record failed Wi-Fi confirmations or certificates rejected
+  before recording. Check OpenBao errors and the journal for those.
+  Until a successful query, and after any failed query,
+  `store_refresh_success` is zero and these database counts are absent.
+  A failed query logs `metrics_refresh_failed` without database details.
+
 ## Storage
 
 SQLite (WAL) with three tables: one-time codes (hash, user, label,

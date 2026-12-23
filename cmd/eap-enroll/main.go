@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -157,23 +158,41 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	errc := make(chan error, 1)
+	errc := make(chan error, 2)
+	servers := 1
+	if addr := a.cfg.MetricsListen; addr != "" {
+		metrics, err := net.Listen("tcp", addr)
+		if err != nil {
+			ln.Close()
+			return fmt.Errorf("metrics listener: %w", err)
+		}
+		servers++
+		go func() { errc <- a.svc.ServeMetrics(ctx, metrics) }()
+		slog.Info("metrics_listening", "address", addr)
+	}
 	go func() { errc <- srv.ServeTLS(ln, "", "") }()
 	slog.Info("listening", "address", a.cfg.Listen)
+	var result error
 	select {
 	case err := <-errc:
-		return err
+		servers--
+		if !errors.Is(err, http.ErrServerClosed) {
+			result = err
+		}
 	case <-ctx.Done():
 	}
+	stop()
 	shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdown); err != nil {
-		return err
+		result = errors.Join(result, err)
 	}
-	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
-		return err
+	for range servers {
+		if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
+			result = errors.Join(result, err)
+		}
 	}
-	return nil
+	return result
 }
 
 func code(args []string) error {

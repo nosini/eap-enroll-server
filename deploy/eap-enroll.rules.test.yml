@@ -1,0 +1,140 @@
+rule_files:
+  - eap-enroll.rules.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'up{job="eap-enroll",instance="test"}'
+        values: '0x15'
+      - series: 'eap_enroll_last_security_event_timestamp_seconds{job="eap-enroll",instance="test",event="credential_reuse"}'
+        values: '0 60x20'
+      - series: 'eap_enroll_pending_revocations{job="eap-enroll",instance="test"}'
+        values: '1x15'
+      - series: 'eap_enroll_openbao_requests_total{job="eap-enroll",instance="test",operation="sign",result="error"}'
+        values: '0 1 2'
+      - series: 'eap_enroll_store_refresh_success{job="eap-enroll",instance="test"}'
+        values: '0x15'
+      - series: 'eap_enroll_attestation_last_success_timestamp_seconds{job="eap-enroll",instance="test"}'
+        values: '1x1460'
+      - series: 'eap_enroll_tls_reload_failures_total{job="eap-enroll",instance="test"}'
+        values: '0 1'
+      - series: 'eap_enroll_connections{job="eap-enroll",instance="test"}'
+        values: '460x15'
+      - series: 'eap_enroll_requests_total{job="eap-enroll",instance="test",operation="server_proof",result="rate_limited"}'
+        values: '0+12x15'
+      - series: 'eap_enroll_server_proofs_in_flight{job="eap-enroll",instance="test"}'
+        values: '2x15'
+    alert_rule_test:
+      - alertname: EapEnrollMetricsDown
+        eval_time: 4m
+        exp_alerts: []
+      - alertname: EapEnrollMetricsDown
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: {job: eap-enroll, instance: test, severity: warning}
+            exp_annotations:
+              summary: 'Cannot scrape enrollment metrics on test'
+      - alertname: EapEnrollSecurityEvent
+        eval_time: 0m
+        exp_alerts: []
+      - alertname: EapEnrollSecurityEvent
+        eval_time: 1m
+        exp_alerts:
+          - exp_labels: {job: eap-enroll, instance: test, event: credential_reuse, severity: critical}
+            exp_annotations:
+              summary: 'Investigate credential_reuse in the enrollment journal on test'
+      - alertname: EapEnrollRevocationPending
+        eval_time: 4m
+        exp_alerts: []
+      - alertname: EapEnrollRevocationPending
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: {job: eap-enroll, instance: test, severity: warning}
+            exp_annotations:
+              summary: 'Check outstanding certificate revocations on test'
+      - alertname: EapEnrollOpenBaoErrors
+        eval_time: 1m
+        exp_alerts: []
+      - alertname: EapEnrollOpenBaoErrors
+        eval_time: 2m
+        exp_alerts:
+          - exp_labels: {job: eap-enroll, instance: test, operation: sign, result: error, severity: warning}
+            exp_annotations:
+              summary: 'OpenBao sign failures on test'
+      - alertname: EapEnrollStoreErrors
+        eval_time: 1m
+        exp_alerts: []
+      - alertname: EapEnrollStoreErrors
+        eval_time: 2m
+        exp_alerts:
+          - exp_labels: {job: eap-enroll, instance: test, severity: warning}
+            exp_annotations:
+              summary: 'Check the enrollment database on test'
+      - alertname: EapEnrollAttestationStale
+        eval_time: 1450m
+        exp_alerts: []
+      - alertname: EapEnrollAttestationStale
+        eval_time: 1451m
+        exp_alerts:
+          - exp_labels: {job: eap-enroll, instance: test, severity: warning}
+            exp_annotations:
+              summary: 'Attestation list missing or older than a day on test'
+      - alertname: EapEnrollTLSReloadFailed
+        eval_time: 0m
+        exp_alerts: []
+      - alertname: EapEnrollTLSReloadFailed
+        eval_time: 1m
+        exp_alerts:
+          - exp_labels: {job: eap-enroll, instance: test, severity: warning}
+            exp_annotations:
+              summary: 'Check enrollment TLS files on test'
+      - alertname: EapEnrollConnectionPressure
+        eval_time: 4m
+        exp_alerts: []
+      - alertname: EapEnrollConnectionPressure
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: {job: eap-enroll, instance: test, severity: warning}
+            exp_annotations:
+              summary: 'Enrollment connections near capacity or repeatedly refused on test'
+      - alertname: EapEnrollRateLimited
+        eval_time: 5m
+        exp_alerts: []
+      - alertname: EapEnrollRateLimited
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: {job: eap-enroll, instance: test, severity: warning}
+            exp_annotations:
+              summary: 'Sustained enrollment rate limiting on test'
+      - alertname: EapEnrollProofSaturation
+        eval_time: 4m
+        exp_alerts: []
+      - alertname: EapEnrollProofSaturation
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: {job: eap-enroll, instance: test, severity: warning}
+            exp_annotations:
+              summary: 'Server proof signing at capacity on test'
+      - alertname: EapEnrollSecurityEvent
+        eval_time: 16m
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'eap_enroll_openbao_requests_total{instance="test",operation="revoke",result="error"}'
+        values: '0 1'
+      - series: 'eap_enroll_requests_total{instance="test",operation="enroll_device",result="store_error"}'
+        values: '0 1 2 2 2'
+    alert_rule_test:
+      - alertname: EapEnrollOpenBaoErrors
+        eval_time: 1m
+        exp_alerts:
+          - exp_labels: {instance: test, operation: revoke, result: error, severity: warning}
+            exp_annotations:
+              summary: 'OpenBao revoke failures on test'
+      - alertname: EapEnrollStoreErrors
+        eval_time: 4m
+        exp_alerts:
+          - exp_labels: {instance: test, severity: warning}
+            exp_annotations:
+              summary: 'Check the enrollment database on test'

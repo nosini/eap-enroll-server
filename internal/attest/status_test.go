@@ -52,6 +52,9 @@ func TestStatusListRefresh(t *testing.T) {
 	l.client = srv.Client()
 	now := time.Now()
 	l.now = func() time.Time { return now }
+	if l.LastSuccess() != 0 {
+		t.Fatal("refresh reported before first fetch")
+	}
 	if err := l.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -73,9 +76,14 @@ func TestStatusListRefresh(t *testing.T) {
 	}
 
 	// A failed refresh keeps the last good list.
+	first := now.Unix()
+	now = now.Add(time.Hour)
 	status = http.StatusInternalServerError
 	if err := l.Refresh(context.Background()); err == nil {
 		t.Error("500 accepted")
+	}
+	if l.LastSuccess() != first {
+		t.Error("lost last successful refresh time")
 	}
 	if err := l.Check(chain[1:], now); err == nil {
 		t.Error("old list lost after a failed refresh")

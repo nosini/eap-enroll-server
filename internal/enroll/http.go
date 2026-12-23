@@ -101,6 +101,7 @@ func (s *Service) Handler() (http.Handler, error) {
 		}
 		mux.HandleFunc("GET "+estPrefix+"wifi/profile", s.authenticated("wifi_profile", 0,
 			func(w http.ResponseWriter, r *http.Request, a authRequest) {
+				s.metrics.request("wifi_profile", "success")
 				s.log.Info("wifi_profile", "remote", r.RemoteAddr, "device", a.dev.ID,
 					"username", a.dev.Username, "key_exchange", keyExchange(r))
 				w.Header().Set("Content-Type", "application/json")
@@ -139,6 +140,7 @@ func cacertsBody(path string) ([]byte, error) {
 
 func (s *Service) static(body []byte) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		s.metrics.request("cacerts", "success")
 		s.logSampled("cacerts", func(log *slog.Logger) {
 			log.Info("cacerts", "remote", r.RemoteAddr, "path", r.URL.Path, "key_exchange", keyExchange(r))
 		})
@@ -180,6 +182,7 @@ func (s *Service) refuse(w http.ResponseWriter, r *http.Request, event string, e
 	// The reasons in newSamplers are sampled: an unauthenticated flood of
 	// them must not drown the audit events that follow. Every other
 	// refusal is always logged.
+	s.metrics.request(event, f.Reason)
 	s.logSampled(f.Reason, func(log *slog.Logger) {
 		log.Log(r.Context(), level, event+"_refused", attrs...)
 	})
@@ -510,6 +513,7 @@ func (s *Service) handleDeviceEnroll(w http.ResponseWriter, r *http.Request) {
 		attrs = append(attrs, attestationLogAttrs(attResult)...)
 	}
 	attrs = append(attrs, keyLogAttrs(keys, keyResult)...)
+	s.metrics.request(event, "success")
 	s.log.Info(event, attrs...)
 	s.respond(w, certs)
 }
@@ -547,6 +551,7 @@ func (s *Service) authenticated(event string, limit int64, next func(http.Respon
 			s.refuse(w, r, event, err, "device", dev.ID, "username", dev.Username)
 			return
 		}
+		s.metrics.exchange(keyExchange(r))
 		if ok, wait := s.devices.allow(dev.ID, s.now()); !ok {
 			s.rateLimited(w, r, event, wait)
 			return
@@ -697,6 +702,7 @@ func (s *Service) handleEnroll(event string, p profile) http.HandlerFunc {
 				s.refuse(w, r, event, err, "device", dev.ID, "username", dev.Username)
 				return
 			}
+			s.metrics.request(event, "success")
 			s.log.Info(event, "remote", r.RemoteAddr, "device", dev.ID, "username", dev.Username, "label", dev.Label,
 				"key_exchange", keyExchange(r))
 			s.respond(w, certs)
@@ -727,6 +733,7 @@ func (s *Service) handleEnroll(event string, p profile) http.HandlerFunc {
 			attrs = append(attrs, attestationLogAttrs(attResult)...)
 		}
 		attrs = append(attrs, keyLogAttrs(keys, keyResult)...)
+		s.metrics.request(event, "success")
 		s.log.Info(event, attrs...)
 		s.respond(w, certs)
 	})
@@ -742,6 +749,7 @@ func (s *Service) handleConfirm(w http.ResponseWriter, r *http.Request, a authRe
 		s.refuse(w, r, event, err, "device", dev.ID, "username", dev.Username)
 		return
 	}
+	s.metrics.request(event, "success")
 	s.log.Info(event, "remote", r.RemoteAddr, "device", dev.ID, "username", dev.Username, "serial", normalizeSerial(serial),
 		"key_exchange", keyExchange(r))
 	w.WriteHeader(http.StatusNoContent)
@@ -778,6 +786,7 @@ func profileBody(p *config.WifiProfile, curves, serverKeys []string) ([]byte, er
 // keyReloader serves the server certificate and reloads it when the
 // files' modification times change, checked at most once a minute.
 type keyReloader struct {
+	metrics           *metrics
 	certFile, keyFile string
 	anchor            []byte // DER of the setup CA, which the chain must contain
 	log               *slog.Logger
@@ -823,12 +832,20 @@ func (k *keyReloader) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	defer k.mu.Unlock()
 	if now := time.Now(); now.Sub(k.lastCheck) >= time.Minute {
 		k.lastCheck = now
-		if stamp, err := fileStamp(k.certFile, k.keyFile); err == nil && stamp != k.stamp {
-			if err := k.load(); err != nil {
-				k.log.Error("tls_reload_failed", "error", err.Error())
-			} else {
-				k.log.Info("tls_reloaded")
+		stamp, err := fileStamp(k.certFile, k.keyFile)
+		if err == nil && stamp == k.stamp {
+			return k.cert, nil
+		}
+		if err == nil {
+			err = k.load()
+		}
+		if err != nil {
+			if k.metrics != nil {
+				k.metrics.reloadFailures.Add(1)
 			}
+			k.log.Error("tls_reload_failed", "error", err.Error())
+		} else {
+			k.log.Info("tls_reloaded")
 		}
 	}
 	return k.cert, nil
@@ -842,7 +859,7 @@ func (s *Service) TLSConfig() (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	k := &keyReloader{certFile: s.cfg.TLSCertFile, keyFile: s.cfg.TLSKeyFile, anchor: anchor[0].Raw, log: s.log}
+	k := &keyReloader{metrics: &s.metrics, certFile: s.cfg.TLSCertFile, keyFile: s.cfg.TLSKeyFile, anchor: anchor[0].Raw, log: s.log}
 	if err := k.load(); err != nil {
 		return nil, err
 	}

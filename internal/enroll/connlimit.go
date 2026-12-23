@@ -21,6 +21,7 @@ const (
 
 // connLimiter counts open connections, in total and per client key.
 type connLimiter struct {
+	metrics    *metrics
 	mu         sync.Mutex
 	perIPLimit int
 	totalLimit int
@@ -47,6 +48,9 @@ func (l *connLimiter) acquire(key string) bool {
 	}
 	l.perIP[key]++
 	l.total++
+	if l.metrics != nil {
+		l.metrics.connections.Add(1)
+	}
 	return true
 }
 
@@ -60,12 +64,18 @@ func (l *connLimiter) release(key string) {
 	}
 	if l.total > 0 {
 		l.total--
+		if l.metrics != nil {
+			l.metrics.connections.Add(-1)
+		}
 	}
 }
 
 // refused logs an over-limit refusal, sampled like the rate_limited
 // lines so a flood of connections cannot drown the journal either.
 func (l *connLimiter) refused(remote, key string) {
+	if l.metrics != nil {
+		l.metrics.refused.Add(1)
+	}
 	if l.log == nil {
 		return
 	}
@@ -137,5 +147,6 @@ func (s *Service) Listen() (net.Listener, error) {
 func (s *Service) WrapListener(ln net.Listener) net.Listener {
 	limiter := newConnLimiter(maxConnsPerIP, maxConnsTotal, s.log, s.connLog,
 		func() time.Time { return s.clockNow() })
+	limiter.metrics = &s.metrics
 	return &limitedListener{Listener: ln, limiter: limiter}
 }

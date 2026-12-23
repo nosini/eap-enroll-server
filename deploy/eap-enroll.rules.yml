@@ -1,0 +1,82 @@
+groups:
+  - name: eap-enroll
+    rules:
+      - alert: EapEnrollMetricsDown
+        expr: up{job="eap-enroll"} == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Cannot scrape enrollment metrics on {{ $labels.instance }}'
+
+      - alert: EapEnrollSecurityEvent
+        expr: |
+          (eap_enroll_last_security_event_timestamp_seconds > 0)
+          and (time() - eap_enroll_last_security_event_timestamp_seconds < 900)
+        labels: {severity: critical}
+        annotations:
+          summary: 'Investigate {{ $labels.event }} in the enrollment journal on {{ $labels.instance }}'
+
+      - alert: EapEnrollRevocationPending
+        expr: eap_enroll_pending_revocations > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Check outstanding certificate revocations on {{ $labels.instance }}'
+
+      - alert: EapEnrollOpenBaoErrors
+        # A failed revocation can involve a certificate the store never recorded.
+        expr: |
+          (increase(eap_enroll_openbao_requests_total{result="error"}[15m]) >= 2)
+          or (increase(eap_enroll_openbao_requests_total{operation=~"revoke|rotate_crl",result="error"}[15m]) > 0)
+        labels: {severity: warning}
+        annotations:
+          summary: 'OpenBao {{ $labels.operation }} failures on {{ $labels.instance }}'
+
+      - alert: EapEnrollStoreErrors
+        expr: |
+          (eap_enroll_store_refresh_success == 0)
+          or sum by (job, instance) (increase(eap_enroll_requests_total{result="store_error"}[15m])) >= 2
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Check the enrollment database on {{ $labels.instance }}'
+
+      - alert: EapEnrollAttestationStale
+        expr: |
+          (eap_enroll_attestation_last_success_timestamp_seconds == 0)
+          or (time() - eap_enroll_attestation_last_success_timestamp_seconds > 86400)
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Attestation list missing or older than a day on {{ $labels.instance }}'
+
+      - alert: EapEnrollTLSReloadFailed
+        expr: increase(eap_enroll_tls_reload_failures_total[15m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: 'Check enrollment TLS files on {{ $labels.instance }}'
+
+      - alert: EapEnrollConnectionPressure
+        expr: |
+          (eap_enroll_connections >= 460)
+          or (increase(eap_enroll_connection_refusals_total[2m]) >= 10)
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Enrollment connections near capacity or repeatedly refused on {{ $labels.instance }}'
+
+      - alert: EapEnrollRateLimited
+        expr: sum by (job, instance) (increase(eap_enroll_requests_total{result="rate_limited"}[2m])) >= 10
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Sustained enrollment rate limiting on {{ $labels.instance }}'
+
+      - alert: EapEnrollProofSaturation
+        expr: |
+          (eap_enroll_server_proofs_in_flight >= 2)
+          or (sum by (job, instance) (increase(eap_enroll_requests_total{result="busy"}[2m])) > 0)
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Server proof signing at capacity on {{ $labels.instance }}'

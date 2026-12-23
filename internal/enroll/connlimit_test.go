@@ -99,12 +99,16 @@ func TestLimitedListenerPerIPLimitAndDoubleClose(t *testing.T) {
 	now := time.Now()
 	sampler := newLogSampler(sampleLimit, sampleWindow)
 	limiter := newConnLimiter(1, 512, newJSONLogger(&logs), sampler, func() time.Time { return now })
+	limiter.metrics = &metrics{}
 	wrapped, accepted := wrapTestListener(t, limiter)
 
 	client1, server1 := dialExpectAccepted(t, wrapped.Addr().String(), accepted)
 	defer client1.Close()
 	// A second concurrent connection from the same address is closed.
 	dialExpectClosed(t, wrapped.Addr().String())
+	if limiter.metrics.connections.Load() != 1 || limiter.metrics.refused.Load() != 1 {
+		t.Error("incorrect metrics after refusing second connection")
+	}
 	// Closing returns the slot exactly once.
 	if err := server1.Close(); err != nil {
 		t.Fatal(err)
@@ -115,6 +119,9 @@ func TestLimitedListenerPerIPLimitAndDoubleClose(t *testing.T) {
 	limiter.mu.Lock()
 	total, perIP := limiter.total, len(limiter.perIP)
 	limiter.mu.Unlock()
+	if limiter.metrics.connections.Load() != 0 {
+		t.Error("open connection gauge after double close")
+	}
 	if total != 0 || perIP != 0 {
 		t.Fatalf("double Close left total %d, per-IP entries %d", total, perIP)
 	}

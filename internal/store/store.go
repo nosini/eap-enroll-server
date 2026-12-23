@@ -831,3 +831,31 @@ func (s *Store) DeleteExpiredCodes(ctx context.Context, now time.Time) (int64, e
 	}
 	return res.RowsAffected()
 }
+
+// Metrics is one aggregate snapshot. A credential awaiting first use
+// still works, so it counts alongside the one it will replace.
+type Metrics struct {
+	Enabled, Disabled, PendingRevocations int64
+	Active, MLDSA, SLHDSA                 int64
+}
+
+// Metrics counts unexpired, unrevoked certificates that should have
+// been revoked, and usable device credentials, in the same snapshot.
+func (s *Store) Metrics(ctx context.Context, now time.Time) (Metrics, error) {
+	var m Metrics
+	err := s.db.QueryRowContext(ctx, `
+ WITH live AS (
+ SELECT d.disabled IS NOT NULL OR c.superseded IS NOT NULL AS pending,
+        c.kind, c.mldsa_key IS NOT NULL AS ml, c.slhdsa_key IS NOT NULL AS slh
+ FROM certificates c JOIN devices d ON d.id = c.device_id
+ WHERE c.revoked IS NULL AND c.not_after > ?
+ )
+ SELECT (SELECT count(*) FROM devices WHERE disabled IS NULL),
+ (SELECT count(*) FROM devices WHERE disabled IS NOT NULL),
+ count(*) FILTER (WHERE pending),
+ count(*) FILTER (WHERE NOT pending AND kind='device'),
+ count(*) FILTER (WHERE NOT pending AND kind='device' AND ml),
+ count(*) FILTER (WHERE NOT pending AND kind='device' AND slh)
+ FROM live`, unix(now)).Scan(&m.Enabled, &m.Disabled, &m.PendingRevocations, &m.Active, &m.MLDSA, &m.SLHDSA)
+	return m, err
+}

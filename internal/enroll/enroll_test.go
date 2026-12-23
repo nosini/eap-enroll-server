@@ -150,10 +150,13 @@ func TestFullLifecycle(t *testing.T) {
 	if e.events("credential_reuse") != 0 {
 		t.Errorf("old connection counted as reuse")
 	}
+	scrape(t, e.svc, "eap_enroll_credential_reuse_total 0")
 	// Presenting the old credential on a new connection is reuse.
 	if r := e.post(e.client(devTLS), "wifi/simpleenroll", "", csrBody(t, newKey(t, elliptic.P384()), "x")); r.status != 403 || !strings.Contains(r.body, "device is disabled") {
 		t.Errorf("old credential after the new one was used: %d %s", r.status, r.body)
 	}
+	scrape(t, e.svc, "eap_enroll_credential_reuse_total 1",
+		`eap_enroll_last_security_event_timestamp_seconds{event="credential_reuse"} `+strconv.FormatInt(e.time().Unix(), 10))
 	if e.events("credential_reuse") != 1 {
 		t.Errorf("credential_reuse logged %d times", e.events("credential_reuse"))
 	}
@@ -617,11 +620,14 @@ func TestWrongCertificateFromOpenBao(t *testing.T) {
 	if len(e.bao.revoked["pki-radius"]) != 1 || e.bao.rotates["pki-radius"] != 1 {
 		t.Errorf("wrong certificate not revoked: %v %v", e.bao.revoked, e.bao.rotates)
 	}
+	scrape(t, e.svc, `eap_enroll_last_security_event_timestamp_seconds{event="openbao_wrong_certificate"} `+strconv.FormatInt(e.time().Unix(), 10))
 	e.bao.wrongCN = false
 	e.bao.failSign = true
 	if r := e.post(e.client(devTLS), "wifi/simpleenroll", "", csrBody(t, newKey(t, elliptic.P384()), "x")); r.status != 502 {
 		t.Errorf("sign failure: %d", r.status)
 	}
+	scrape(t, e.svc, `eap_enroll_openbao_requests_total{operation="sign",result="error"} 1`,
+		`eap_enroll_requests_total{operation="enroll_wifi",result="openbao_wrong_certificate"} 1`)
 }
 
 func TestDisableRetriesAfterRotateFailure(t *testing.T) {

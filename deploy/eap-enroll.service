@@ -47,6 +47,8 @@ RestrictAddressFamilies=AF_INET AF_INET6
 # The port must match "listen" in the configuration.
 SocketBindDeny=any
 SocketBindAllow=tcp:8443
+# For metrics_listen = 127.0.0.1:9400 also allow the metrics port.
+#SocketBindAllow=ipv4:tcp:9400
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

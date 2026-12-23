@@ -72,6 +72,7 @@ const tooManyCertificatesRetry = 3600
 
 // Service holds what the handlers and admin commands need.
 type Service struct {
+	metrics       metrics
 	cfg           *config.Config
 	store         *store.Store
 	bao           *openbao.Client
@@ -132,7 +133,8 @@ func New(cfg *config.Config, st *store.Store, bao *openbao.Client, log *slog.Log
 		}
 	}
 	return &Service{
-		cfg: cfg, store: st, bao: bao, log: log, now: time.Now, fingerprint: fp,
+		metrics: metrics{requests: initialRequests()},
+		cfg:     cfg, store: st, bao: bao, log: log, now: time.Now, fingerprint: fp,
 		limits: newLimiter(postRate, postBurst), devices: newLimiter(postRate, deviceBurst),
 		proofs: newLimiter(proofRate, proofBurst), prover: prover,
 		samplers:     newSamplers(),
@@ -518,6 +520,7 @@ func (s *Service) sign(ctx context.Context, p profile, dev store.Device, present
 			} else {
 				s.log.Error("revoke_failed", "mount", p.mount, "error", "unusable sign answer names no serial")
 			}
+			s.metrics.lastWrongCertificate.Store(s.clockNow().Unix())
 			return nil, nil, fail(502, "openbao_wrong_certificate", "certificate authority error", err)
 		}
 		return nil, nil, fail(502, "openbao_error", "certificate authority unavailable", err)
@@ -525,6 +528,7 @@ func (s *Service) sign(ctx context.Context, p profile, dev store.Device, present
 	serial := openbao.SerialText(signed.Certificate.SerialNumber)
 	if err := checkIssued(signed, csr, name, uri, p, s.now()); err != nil {
 		s.revokeUnrecorded(ctx, p.mount, serial)
+		s.metrics.lastWrongCertificate.Store(s.clockNow().Unix())
 		return nil, nil, fail(502, "openbao_wrong_certificate", "certificate authority error", err)
 	}
 	// Once signed, the certificate is recorded even if the client has gone
@@ -730,6 +734,7 @@ func (s *Service) credentialReuse(ctx context.Context, dev store.Device, cert st
 	disabled, already, err := s.store.DisableDevice(ctx, dev.ID, now)
 	if err != nil {
 		// Not disabled: the next use of the credential tries again.
+		s.metrics.credentialReuse(now)
 		s.log.Error("credential_reuse", "device", dev.ID, "username", dev.Username,
 			"label", dev.Label, "serial", cert.Serial)
 		s.log.Error("disable_failed", "device", dev.ID, "error", err.Error())
@@ -738,6 +743,7 @@ func (s *Service) credentialReuse(ctx context.Context, dev store.Device, cert st
 	if already {
 		return fail(403, "device_disabled", "device is disabled", nil)
 	}
+	s.metrics.credentialReuse(now)
 	s.log.Error("credential_reuse", "device", dev.ID, "username", dev.Username,
 		"label", dev.Label, "serial", cert.Serial)
 	if remaining, err := s.revokeDisabled(ctx, disabled, now); err != nil {

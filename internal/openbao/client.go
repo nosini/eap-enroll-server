@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nosini/eap-enroll-server/internal/config"
@@ -64,6 +65,8 @@ func (e *Error) Error() string {
 // Client talks to OpenBao with an AppRole token it obtains and renews by
 // logging in again.
 type Client struct {
+	loginStats, signStats, revokeStats, rotateStats, userStats operations
+
 	cfg  config.OpenBao
 	base *url.URL
 	http *http.Client
@@ -366,7 +369,8 @@ func (c *Client) Close(ctx context.Context) error {
 }
 
 // logIn logs in with the AppRole and returns the token and its lease.
-func (c *Client) logIn(ctx context.Context) (string, time.Duration, error) {
+func (c *Client) logIn(ctx context.Context) (token string, ttl time.Duration, err error) {
+	defer func() { c.loginStats.record(err) }()
 	roleID, err := readSecretFile(c.cfg.RoleIDFile)
 	if err != nil {
 		return "", 0, fmt.Errorf("role ID: %w", err)
@@ -446,7 +450,8 @@ func (e *IssuedError) Unwrap() error { return e.Err }
 
 // Sign signs a PEM CSR with mount/role. If OpenBao answers but the answer
 // is unusable, the error is an *IssuedError.
-func (c *Client) Sign(ctx context.Context, mount, role string, req SignRequest) (*Signed, error) {
+func (c *Client) Sign(ctx context.Context, mount, role string, req SignRequest) (signed *Signed, err error) {
+	defer func() { c.signStats.record(err) }()
 	var resp struct {
 		Data struct {
 			Certificate  string   `json:"certificate"`
@@ -505,7 +510,8 @@ func serialFromAnswer(serialNumber string, parsed []*x509.Certificate) string {
 
 // Revoke revokes a certificate by serial (as returned by SerialText).
 // It doesn't rebuild the CRL; call RotateCRL afterwards.
-func (c *Client) Revoke(ctx context.Context, mount, serial string) error {
+func (c *Client) Revoke(ctx context.Context, mount, serial string) (err error) {
+	defer func() { c.revokeStats.record(err) }()
 	colon, err := colonSerial(serial)
 	if err != nil {
 		return err
@@ -514,14 +520,16 @@ func (c *Client) Revoke(ctx context.Context, mount, serial string) error {
 }
 
 // RotateCRL rebuilds the mount's CRL, which auto_rebuild otherwise defers.
-func (c *Client) RotateCRL(ctx context.Context, mount string) error {
+func (c *Client) RotateCRL(ctx context.Context, mount string) (err error) {
+	defer func() { c.rotateStats.record(err) }()
 	return c.call(ctx, http.MethodGet, mount+"/crl/rotate", nil, nil)
 }
 
 // EnabledUser returns the stored spelling of username if it is in the
 // user-groups map (ignoring case) and not disabled; ErrUserNotEnabled if
 // not; another error if the map can't be read or is malformed.
-func (c *Client) EnabledUser(ctx context.Context, username string) (string, error) {
+func (c *Client) EnabledUser(ctx context.Context, username string) (name string, err error) {
+	defer func() { c.userStats.record(err) }()
 	var resp struct {
 		Data struct {
 			Data map[string]any `json:"data"`
@@ -589,4 +597,28 @@ func colonSerial(s string) (string, error) {
 		parts[i] = hex.EncodeToString([]byte{v})
 	}
 	return strings.Join(parts, ":"), nil
+}
+
+// Count complete operations, including local and decoding failures. An
+// authenticated call retried after a login contributes only its final result.
+type operations struct{ success, failure atomic.Uint64 }
+
+func (o *operations) record(err error) {
+	if err == nil || errors.Is(err, ErrUserNotEnabled) {
+		o.success.Add(1)
+	} else {
+		o.failure.Add(1)
+	}
+}
+
+// RangeOperations reports cumulative counts under fixed operation names.
+func (c *Client) RangeOperations(visit func(name string, success, failure uint64)) {
+	report := func(name string, o *operations) {
+		visit(name, o.success.Load(), o.failure.Load())
+	}
+	report("login", &c.loginStats)
+	report("sign", &c.signStats)
+	report("revoke", &c.revokeStats)
+	report("rotate_crl", &c.rotateStats)
+	report("user_lookup", &c.userStats)
 }

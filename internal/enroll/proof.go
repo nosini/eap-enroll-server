@@ -116,6 +116,7 @@ func (s *Service) handleServerProof(w http.ResponseWriter, r *http.Request) {
 		s.refuse(w, r, event, err)
 		return
 	}
+	s.metrics.request(event, "success")
 	s.logSampled(event, func(log *slog.Logger) {
 		log.Info(event, "remote", r.RemoteAddr, "key_exchange", keyExchange(r))
 	})

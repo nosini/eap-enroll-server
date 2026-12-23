@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -97,6 +98,7 @@ type ServerSLHDSA struct {
 // Config is the whole configuration file.
 type Config struct {
 	Listen            string   `json:"listen"`
+	MetricsListen     string   `json:"metrics_listen"`
 	PublicURL         string   `json:"public_url"`
 	TLSCertFile       string   `json:"tls_cert_file"`
 	TLSKeyFile        string   `json:"tls_key_file"`
@@ -270,6 +272,12 @@ func (c *Config) validate() error {
 		}
 	}
 	need("listen", c.Listen)
+	if c.MetricsListen != "" {
+		addr, err := netip.ParseAddrPort(c.MetricsListen)
+		if err != nil || !addr.Addr().IsLoopback() || addr.Addr().Zone() != "" || addr.Port() == 0 {
+			errs = append(errs, errors.New("metrics_listen must be a loopback IP address and nonzero port"))
+		}
+	}
 	need("database", c.Database)
 	// It goes into the QR code verbatim and the client appends
 	// /.well-known/est/..., so not even a trailing slash.

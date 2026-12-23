@@ -33,6 +33,7 @@ fields are errors.
 | Field | Meaning |
 | --- | --- |
 | `listen` | Listen address. The service terminates TLS itself, because it needs the client certificate and the client's address. |
+| `metrics_listen` | Optional loopback IP and port for Prometheus, for example `127.0.0.1:9400`. Empty or omitted disables it. |
 | `public_url` | URL the phones use, `https://host[:port]`, without a path, trailing slash, query or `#`. |
 | `tls_cert_file`, `tls_key_file` | Server certificate chain and key. The chain must include the `setup_ca_file` certificate. Changed files are picked up within a minute. |
 | `setup_ca_file` | One CA certificate from the server's chain; its fingerprint goes into the QR code and the phone pins it. |
@@ -52,6 +53,31 @@ fields are errors.
 
 [deploy/eap-enroll.service](deploy/eap-enroll.service) is an example
 systemd unit.
+
+## Prometheus
+
+Set `"metrics_listen": "127.0.0.1:9400"` in the configuration. With the
+example systemd unit, also uncomment `SocketBindAllow=ipv4:tcp:9400`.
+After reloading the unit and restarting the service, check locally with
+
+```sh
+curl -fsS http://127.0.0.1:9400/metrics | promtool check metrics
+```
+
+[deploy/prometheus.yml](deploy/prometheus.yml) shows a local scrape and
+loads [ten alert rules](deploy/eap-enroll.rules.yml). The metrics listener
+uses HTTP without authentication. Any local process can read it. For
+central monitoring, use a local collector with an authenticated, encrypted
+connection to the monitoring system. Keep a separate HTTPS probe of
+`/.well-known/est/device/cacerts` for availability and TLS expiry.
+
+See [Metrics](docs/design.md#metrics) for what the counters and gauges
+cover. Check the rules from the repository root with
+
+```sh
+promtool check config deploy/prometheus.yml
+promtool test rules deploy/eap-enroll.rules.test.yml
+```
 
 ## Server key
 
