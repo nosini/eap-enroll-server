@@ -8,13 +8,19 @@ import (
 	"bytes"
 	"context"
 	"crypto/elliptic"
+	"crypto/sha256"
 	"crypto/sha512"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nosini/eap-enroll-server/internal/openbao"
 	"github.com/nosini/eap-enroll-server/internal/slhdsa"
@@ -272,6 +278,53 @@ func TestSLHDSAEnroll(t *testing.T) {
 	}
 }
 
+func TestSLHDSAAttestedRenewal(t *testing.T) {
+	var root, inter *ca
+	e := newEnvWith(t, func(cfg map[string]any, dir string) {
+		root, inter = attestationConfig(t, cfg, dir)
+		serverKeyConfig(t, cfg, dir)
+		cfg["require_ml_dsa_key"] = true
+		cfg["require_slh_dsa_key"] = true
+	})
+	e.svc.attestStatus = nil
+
+	q := signedReq{path: "device/simpleenroll", bearer: e.code("alice", "Phone")}
+	challenge := sha256.Sum256([]byte(q.bearer))
+	for _, event := range []string{"enroll_device", "reenroll_device"} {
+		ec, pq, slh := newKey(t, elliptic.P384()), genMLDSAKey(t), genSLHKey(t)
+		q.body, q.newKey, q.newSLHKey = csrBody(t, ec, "x"), pq, slh
+		q.attestation, q.newKeyChain = attestedKeys(t, root, inter, ec, 1, pq, challenge[:])
+		r := e.send(q)
+		if r.status != 200 {
+			t.Fatalf("%s: %d %q %s %v", event, r.status, r.header.Get("Enroll-Error"), r.body, r.err)
+		}
+
+		spki, err := x509.MarshalPKIXPublicKey(pq.Public())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(spki)
+		var entry map[string]any
+		for line := range strings.SplitSeq(e.logs.String(), "\n") {
+			entry = nil
+			if json.Unmarshal([]byte(line), &entry) == nil && entry["msg"] == event {
+				break
+			}
+		}
+		if entry["msg"] != event || entry["attestation_security_level"] != "TrustedEnvironment" ||
+			entry["ml_dsa_attestation_security_level"] != "TrustedEnvironment" ||
+			entry["ml_dsa_key"] != hex.EncodeToString(sum[:]) || entry["slh_dsa_key"] != slhdsa.Fingerprint(slh.Public()) {
+			t.Errorf("%s missing attestation or key fingerprints: %v", event, entry)
+		}
+		challenge = sha256.Sum256(r.certs[0].Raw)
+		q = signedReq{path: "device/simplereenroll", cert: tlsCert(r.certs, ec), key: pq, slhKey: slh}
+	}
+	q.method, q.path = http.MethodGet, "wifi/profile"
+	if r := e.send(q); r.status != 200 {
+		t.Errorf("renewed credential: %d %s", r.status, r.body)
+	}
+}
+
 func TestSLHDSASignedRequests(t *testing.T) {
 	e := newSLHEnv(t, true)
 	d, slh := e.enrollSLH("alice", true)
@@ -404,6 +457,25 @@ func TestSLHDSAUpgrade(t *testing.T) {
 	if n := e.events("credential_reuse") + e.events("device_disabled"); n != 0 {
 		t.Errorf("%d devices disabled", n)
 	}
+
+	// A new connection with the retired EC key alone cannot affect the
+	// upgraded credential. A copy with its ML-DSA key still counts as reuse.
+	e.advance(time.Minute)
+	unsigned := signedReq{method: http.MethodGet, path: "wifi/profile", cert: d.cert, burst: true}
+	for range postBurst {
+		wantRefusal(t, "old EC key alone", e.send(unsigned), 401, "bad_signature")
+	}
+	wantRefusal(t, "address exhausted", e.send(unsigned), 429, "rate_limited")
+	if r := e.send(signedReq{method: http.MethodGet, path: "wifi/profile", cert: upgraded.cert,
+		key: pq, slhKey: slh, burst: true}); r.status != 200 {
+		t.Fatalf("upgraded credential after unsigned requests: %d %s", r.status, r.body)
+	}
+	unsigned.key = d.key
+	wantRefusal(t, "signed with retired credential", e.send(unsigned), 403, "credential_reuse")
+	if e.events("credential_reuse") != 1 {
+		t.Error("reuse not logged")
+	}
+	wantRefusal(t, "device after reuse", profile(upgraded, slh), 403, "device_disabled")
 }
 
 // A phone that can't make an ML-DSA key can have an SLH-DSA key.
@@ -414,6 +486,21 @@ func TestSLHDSAWithoutMLDSA(t *testing.T) {
 	if r := e.send(q); r.status != 200 {
 		t.Errorf("SLH-DSA only: %d %q", r.status, r.header.Get("Enroll-Error"))
 	}
+	e.svc.cfg.RequireMLDSAKey = true
+	wantRefusal(t, "signed but missing ML-DSA key", e.send(q), 403, "ml_dsa_key_required")
 	q.slhKey = nil
 	wantRefusal(t, "unsigned", e.send(q), 401, "bad_signature")
+}
+
+func TestCorruptStoredSLHDSAKey(t *testing.T) {
+	s := new(Service)
+	for _, size := range []int{0, slhdsa.PublicKeySize - 1, slhdsa.PublicKeySize + 1} {
+		cred := store.Certificate{SLHDSAKey: make([]byte, size)}
+		r := httptest.NewRequest(http.MethodGet, estPrefix+"wifi/profile", nil)
+		_, err := s.readSignedRequest(httptest.NewRecorder(), r, cred, 0)
+		var f *Failure
+		if !errors.As(err, &f) || f.Status != 500 || f.Reason != "store_error" {
+			t.Errorf("stored key of %d bytes: got %v, want 500 store_error", size, err)
+		}
+	}
 }

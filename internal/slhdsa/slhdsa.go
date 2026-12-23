@@ -137,8 +137,12 @@ func (k *PrivateKey) PEM() ([]byte, error) {
 func ParsePEM(data []byte) (*PrivateKey, error) {
 	data = bytes.TrimSpace(data)
 	block, rest := pem.Decode(data)
-	if block == nil || !bytes.HasPrefix(data, []byte("-----BEGIN ")) || len(bytes.TrimSpace(rest)) != 0 {
+	if block == nil || !bytes.HasPrefix(data, []byte("-----BEGIN ")) ||
+		bytes.Count(data, []byte("-----BEGIN")) != 1 || len(bytes.TrimSpace(rest)) != 0 {
 		return nil, errors.New("not a single PEM block")
+	}
+	if len(block.Headers) != 0 {
+		return nil, errors.New("unexpected PEM headers")
 	}
 	if block.Type != pemType {
 		return nil, fmt.Errorf("PEM block is %q, not %q", block.Type, pemType)
@@ -146,6 +150,9 @@ func ParsePEM(data []byte) (*PrivateKey, error) {
 	var info pkcs8
 	if rest, err := asn1.Unmarshal(block.Bytes, &info); err != nil || len(rest) != 0 {
 		return nil, errors.New("not a PKCS#8 private key")
+	}
+	if info.Version != 0 {
+		return nil, errors.New("unsupported PKCS#8 private key version")
 	}
 	if !info.Algorithm.Algorithm.Equal(oid) {
 		return nil, fmt.Errorf("private key algorithm is %v, not SLH-DSA-SHA2-256f", info.Algorithm.Algorithm)

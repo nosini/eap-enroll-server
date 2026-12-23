@@ -479,7 +479,8 @@ that hands it the connected `SSLSocket` first.
 A device credential issued without an ML-DSA key (by an older app, or
 on a phone that can't make one) sends no `ML-DSA-Signature`; any it
 sends is ignored. A service that requires ML-DSA keys refuses such
-credentials outright with `403 ml_dsa_key_required`; the phone then
+credentials with `403 ml_dsa_key_required` after checking any SLH-DSA
+signature required by the credential. The phone then
 needs a new code (and an app and Android version that can make the
 key). A service that doesn't require them yet accepts them, and a
 renewal may add an ML-DSA key: a phone that has such a credential and
@@ -686,8 +687,8 @@ A credential without an SLH-DSA key keeps working as long as the service
 doesn't require one; an `SLH-DSA-Signature` sent with it is ignored. A
 renewal may add a key. A phone that has pins and such a credential should
 renew right away, before the service starts requiring keys: after that,
-the credential gets `403 slh_dsa_key_required` on every request and the
-phone needs a new code.
+an otherwise valid request with that credential gets
+`403 slh_dsa_key_required` and the phone needs a new code.
 
 Once a device credential has an SLH-DSA key, every request with it needs
 `SLH-DSA-Signature`, and every renewal needs a new SLH-DSA key, whatever
@@ -777,13 +778,19 @@ renewal answer it got.
 
 Once the phone has stored the renewed credential it must never use the
 old one again, and it must not send requests with the old credential
-concurrently with the renewal. Using a superseded credential is treated
-as a copied credential: the service disables the device, revokes its
-certificates and answers 403. The device then needs a new code. The one
-exception is a connection that was opened before the credential was
-superseded, such as a pooled keep-alive connection: requests on it get
-`401 credential_superseded` and the device stays enabled. Close such
-connections when switching, as described under [TLS](#tls).
+concurrently with the renewal. The service checks all signatures required
+by the old credential even if it now requires another key as well.
+Using a superseded credential with valid signatures counts as reuse.
+The service disables the device, revokes its certificates and answers
+403. The device then needs a new code. Two exceptions apply.
+
+- Once the service requires either post-quantum key, an EC-only
+  credential gets `403 ml_dsa_key_required` or `403 slh_dsa_key_required`
+  without disabling the device.
+- On a connection opened before the credential was superseded, such as
+  a pooled keep-alive connection, reuse detection returns
+  `401 credential_superseded` and the device stays enabled. Close such
+  connections when switching, as described under [TLS](#tls).
 
 When a phone is set up again, disable its old device with
 `eap-enroll disable` instead of leaving it to expire.

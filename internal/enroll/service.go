@@ -614,6 +614,16 @@ func (s *Service) EnrollDevice(ctx context.Context, code string, csr *x509.Certi
 	return dev, certs, nil
 }
 
+func (s *Service) checkRequiredKeys(cred store.Certificate) error {
+	if s.cfg.RequireMLDSAKey && cred.MLDSAKey == nil {
+		return fail(403, "ml_dsa_key_required", "an ML-DSA key is required", nil)
+	}
+	if s.cfg.RequireSLHDSAKey && cred.SLHDSAKey == nil {
+		return fail(403, "slh_dsa_key_required", "an SLH-DSA key is required", nil)
+	}
+	return nil
+}
+
 // Authenticate maps a verified client certificate to an enabled device
 // and returns the credential's record. verified must come from
 // tls.ConnectionState.VerifiedChains, so the certificate chains to
@@ -654,11 +664,22 @@ func (s *Service) Authenticate(ctx context.Context, verified [][]*x509.Certifica
 	if !strings.EqualFold(leaf.Subject.CommonName, dev.Username) {
 		return dev, store.Certificate{}, fail(401, "unknown_cert", "unknown client certificate", nil)
 	}
+	// An EC-only credential can't prove possession of any post-quantum
+	// key. Once one is required, refuse it even for reuse detection.
+	keyErr := s.checkRequiredKeys(cert)
+	if keyErr != nil && cert.MLDSAKey == nil && cert.SLHDSAKey == nil {
+		return dev, store.Certificate{}, keyErr
+	}
 	if err := verify(cert); err != nil {
 		return dev, store.Certificate{}, err
 	}
 	if cert.Revoked != nil || cert.Superseded != nil {
 		return dev, store.Certificate{}, s.credentialReuse(ctx, dev, cert)
+	}
+	// A verified copy still counts as reuse above, but a credential
+	// missing a required key must never retire another credential.
+	if keyErr != nil {
+		return dev, store.Certificate{}, keyErr
 	}
 	if !s.now().Before(cert.NotAfter) {
 		return dev, store.Certificate{}, fail(401, "expired_cert", "client certificate expired", nil)

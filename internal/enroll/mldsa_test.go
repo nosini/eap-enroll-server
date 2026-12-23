@@ -439,7 +439,20 @@ func TestMLDSAOptional(t *testing.T) {
 		body: csrBody(t, newKey(t, elliptic.P384()), "x"), cert: other}), 403, "ml_dsa_key_required")
 	if r := e.send(signedReq{path: "wifi/simpleenroll", body: csrBody(t, newKey(t, elliptic.P384()), "x"),
 		cert: upgraded.cert, key: upgraded.key}); r.status != 200 {
-		t.Errorf("credential with key, required: %d %s", r.status, r.body)
+		t.Fatalf("credential with key, required: %d %s", r.status, r.body)
+	}
+
+	// Even on a new connection the retired EC-only credential must
+	// neither disable the device nor spend its tokens.
+	e.advance(time.Minute)
+	old := signedReq{path: "wifi/simpleenroll", cert: legacy.cert, burst: true}
+	for range postBurst {
+		wantRefusal(t, "retired EC key", e.send(old), 403, "ml_dsa_key_required")
+	}
+	wantRefusal(t, "address exhausted", e.send(old), 429, "rate_limited")
+	if r := e.send(signedReq{path: "wifi/simpleenroll", body: csrBody(t, newKey(t, elliptic.P384()), "x"),
+		cert: upgraded.cert, key: upgraded.key, burst: true}); r.status != 200 {
+		t.Errorf("upgraded credential after EC-only requests: %d %s", r.status, r.body)
 	}
 }
 

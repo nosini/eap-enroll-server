@@ -50,6 +50,13 @@ the phone's keystore and that only this service trusts.
   401 `credential_superseded` instead. TLS session resumption is off,
   because a resumed session would present the credential of its first
   handshake on a new connection.
+- When either post-quantum key is required, an EC-only credential is
+  refused without triggering reuse detection. Otherwise a forged legacy
+  EC key could disable a device that has since upgraded. For a credential
+  with at least one post-quantum key, the service verifies signatures
+  from all its stored keys and checks for reuse before enforcing any
+  new key requirement. A refusal leaves the credential's first-use
+  timestamp unchanged and cannot supersede older credentials.
 - A credential is checked when the request arrives and again in the
   database transaction that records the certificate the request gets.
   If it was superseded in between (the request body was slow, or OpenBao
@@ -442,7 +449,9 @@ Checks, besides those for ML-DSA keys, which apply in the same way:
   version is never tried, so there is no fallback to version 1 for a
   credential with an SLH-DSA key.
 - ML-DSA is checked first, then SLH-DSA; both must be valid. The refusal
-  is 401 `bad_signature` for either. The log says which.
+  is 401 `bad_signature` for either. The log says which. A stored
+  SLH-DSA key of the wrong length is a 500 `store_error`, as is an
+  unreadable stored ML-DSA key.
 - The registration headers are decoded before the signatures that cover
   them. A malformed one is a 400 for that header, charged to the client
   address like any failed authentication.
@@ -479,13 +488,16 @@ on any other connection.
   have been reloaded since.
 - Each proof costs about 50 ms of CPU time and anyone can ask for one.
   Two are signed at a time; a request that waits more than 5 seconds for
-  its turn gets 503 `busy`. The limit per client address is under [Rate
-  limits](#rate-limits).
+  its turn gets 503 `busy`. A request canceled before signing starts
+  leaves the queue without a signature or a refusal log entry. The
+  limit per client address is under [Rate limits](#rate-limits).
 - An idle connection is closed after 30 seconds. The phone only signs
   between the proof and its request, and anyone can hold a connection
   this long.
-- The key file is checked at start by signing and verifying: phones that
-  pin a key whose signatures don't verify would be locked out.
+- The key file must contain one `PRIVATE KEY` PEM block without headers,
+  with PKCS#8 PrivateKeyInfo version 0. The service signs and verifies
+  a test message at startup. A damaged key would lock out phones that
+  pin it.
 - The key is separate from the TLS key and is read only at start.
   `wifi/profile` lists its fingerprint and the standby key's. The
   standby's private half isn't on the server, so taking over the server
@@ -520,10 +532,10 @@ minute, burst 30. A phone asks once per connection and may share its
 address with others; the rate is still less than 3% of a CPU core per
 address.
 
-Requests with a device credential are limited per device instead, with
-the same rate but a burst of 10 (setting up a phone takes several
-requests in a row): authentication comes first, and only a failed
-authentication is charged to the client address. A phone with a valid
+Authenticated requests are limited per device to 10 per minute with a
+burst of 10 (setting up a phone takes several requests in a row).
+Bad signatures and missing required keys on the presented credential
+count against the client address. A phone with a valid
 credential is therefore never affected by the address it shares with
 other clients, for example behind NAT or CGNAT. Nor are the answers
 about its credential: 401 `credential_superseded` (the phone's old
@@ -565,10 +577,10 @@ total. Lines over that are counted instead of logged, and the next
 logged line's window reports the count in one
 `rate_limited_suppressed` event, so a flood of them cannot drown the
 audit events around it. The same sampling applies, each with its own
-count and `<name>_suppressed` event, to the other lines anyone can cause
-without limit: the refusals `busy`, `bad_path` and
-`pq_key_exchange_required`, and `cacerts`. It also applies to over-limit
-connection refusals (`connection_refused`, with
+count and `<name>_suppressed` event, to the refusals `busy`, `bad_path`
+and `pq_key_exchange_required` and successful `cacerts` and
+`server_proof` requests. It also applies to over-limit connection
+refusals (`connection_refused`, with
 `connection_refused_suppressed` for the dropped count).
 
 ## Audit log
@@ -583,6 +595,7 @@ JSON lines on standard error (the journal): `code_created`,
 `connection_refused_suppressed`, `tls_handshake_errors_suppressed`,
 `busy_suppressed`, `bad_path_suppressed`,
 `pq_key_exchange_required_suppressed`, `cacerts_suppressed`,
+`server_proof_suppressed`,
 and `<event>_refused` with a
 `reason`: `bad_code`, `code_used`, `code_expired`, `no_code`,
 `no_client_cert`, `unknown_cert`, `expired_cert`, `user_disabled`,

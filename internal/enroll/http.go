@@ -566,15 +566,12 @@ func (s *Service) authenticated(event string, limit int64, next func(http.Respon
 
 // readSignedRequest reads the body of a request made with the credential
 // cred and checks its signatures, ML-DSA first: one by each key the
-// credential has. A credential without a key the service requires is
-// refused. A missing or malformed signature is refused before the body is
-// read. It returns the body.
+// credential has. A missing or malformed signature is refused before
+// the body is read.
 func (s *Service) readSignedRequest(w http.ResponseWriter, r *http.Request, cred store.Certificate, limit int64) ([]byte, error) {
-	if s.cfg.RequireMLDSAKey && len(cred.MLDSAKey) == 0 {
-		return nil, fail(403, "ml_dsa_key_required", "an ML-DSA key is required", nil)
-	}
-	if s.cfg.RequireSLHDSAKey && len(cred.SLHDSAKey) == 0 {
-		return nil, fail(403, "slh_dsa_key_required", "an SLH-DSA key is required", nil)
+	v2 := cred.SLHDSAKey != nil
+	if v2 && len(cred.SLHDSAKey) != slhdsa.PublicKeySize {
+		return nil, fail(500, "store_error", "internal error", fmt.Errorf("stored SLH-DSA key has %d bytes", len(cred.SLHDSAKey)))
 	}
 	bad := func(err error) ([]byte, error) {
 		return nil, fail(401, "bad_signature", "invalid request signature", err)
@@ -585,7 +582,7 @@ func (s *Service) readSignedRequest(w http.ResponseWriter, r *http.Request, cred
 		keys                keyHeaders
 		err                 error
 	)
-	if len(cred.MLDSAKey) > 0 {
+	if cred.MLDSAKey != nil {
 		if pub, err = parseMLDSAKey(cred.MLDSAKey); err != nil {
 			return nil, fail(500, "store_error", "internal error", fmt.Errorf("stored ML-DSA key: %w", err))
 		}
@@ -593,7 +590,6 @@ func (s *Service) readSignedRequest(w http.ResponseWriter, r *http.Request, cred
 			return bad(err)
 		}
 	}
-	v2 := len(cred.SLHDSAKey) > 0
 	if v2 {
 		if slhdsaSig, err = fixedHeader(r, headerSLHDSASignature, slhdsa.SignatureSize); err != nil {
 			return bad(err)
@@ -644,22 +640,17 @@ func (s *Service) readSignedRequest(w http.ResponseWriter, r *http.Request, cred
 // address, so a shared address can't lock out a phone that has one or
 // hide what happened to it:
 //   - credential_superseded is the device's credential, replaced while
-//     the connection was open; it is charged to the device, and so is
-//     ml_dsa_key_required and slh_dsa_key_required, the state of the
-//     device's own credential.
-//   - bad_signature is charged to the client address: whoever sends it
-//     may hold the EC key without the others, and mustn't use up the
-//     device's own requests. Valid requests never take from the
-//     address's bucket, so this doesn't limit a phone behind a shared
-//     address.
+//     the connection was open; it is charged to the device.
+//   - Bad signatures and missing required keys are charged to the client
+//     address. Someone with only a legacy EC key mustn't use up the
+//     upgraded device's requests.
 //   - credential_reuse has already disabled the device, and a server
 //     error isn't the client's doing; both are answered as they are.
 func (s *Service) authFailureAllowed(r *http.Request, dev store.Device, err error) (bool, time.Duration) {
 	var f *Failure
 	errors.As(err, &f)
 	switch {
-	case f != nil && (f.Reason == "credential_superseded" || f.Reason == "ml_dsa_key_required" ||
-		f.Reason == "slh_dsa_key_required"):
+	case f != nil && f.Reason == "credential_superseded":
 		return s.devices.allow(dev.ID, s.now())
 	case f == nil || f.Reason == "credential_reuse" || f.Status >= 500:
 		return true, 0

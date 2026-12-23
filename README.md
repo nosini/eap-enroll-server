@@ -95,8 +95,8 @@ this order:
 1. Configure `server_slh_dsa`.
 2. Update the app on all phones to a version that supports SLH-DSA.
 3. Before `require_pq_key_exchange`: check that no phone still uses a key
-   exchange without ML-KEM. Every request a phone makes is logged with
-   `key_exchange`; `CurveP384` and `CurveP521` have none.
+   exchange without ML-KEM. Check `key_exchange` on authenticated
+   requests. `CurveP384` and `CurveP521` have no ML-KEM.
 4. Before `require_slh_dsa_key`: besides the update, every phone must have
    renewed to a device credential with an SLH-DSA key. The
    `enroll_device` and `reenroll_device` log lines show it as
@@ -128,7 +128,8 @@ When a phone is set up again with a new code, disable its old device.
 whose revocation didn't finish and says to rerun `disable`.
 The service disables a device by itself when a superseded device
 credential is used again (`credential_reuse` in the log); the phone then
-needs a new code.
+needs a new code. Once either post-quantum key is required, an EC-only
+credential is refused without disabling the device.
 
 ## Licence
 

@@ -7,6 +7,7 @@ package slhdsa
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/asn1"
 	"encoding/hex"
 	"encoding/pem"
 	"os"
@@ -116,6 +117,12 @@ func TestKeyFile(t *testing.T) {
 
 	data, _ := os.ReadFile(path)
 	block, _ := pem.Decode(data)
+	info := pkcs8{Version: 1, PrivateKey: k.raw}
+	info.Algorithm.Algorithm = oid
+	wrongVersion, err := asn1.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
 	damaged := bytes.Clone(block.Bytes)
 	damaged[len(damaged)-1] ^= 1 // PK.root
 	wrongAlg := bytes.Replace(block.Bytes, []byte{0x04, 0x03, 0x19}, []byte{0x04, 0x03, 0x18}, 1)
@@ -123,14 +130,17 @@ func TestKeyFile(t *testing.T) {
 		return pem.EncodeToMemory(&pem.Block{Type: typ, Bytes: der})
 	}
 	for name, data := range map[string][]byte{
-		"empty":           nil,
-		"not PEM":         []byte("key"),
-		"text before":     append([]byte("key\n"), data...),
-		"two keys":        append(bytes.Clone(data), data...),
-		"other type":      encode("PUBLIC KEY", block.Bytes),
-		"trailing data":   encode(pemType, append(bytes.Clone(block.Bytes), 0)),
-		"damaged key":     encode(pemType, damaged),
-		"other algorithm": encode(pemType, wrongAlg),
+		"empty":               nil,
+		"not PEM":             []byte("key"),
+		"text before":         append([]byte("key\n"), data...),
+		"corrupt first block": append([]byte("-----BEGIN PRIVATE KEY-----\n!\n-----END PRIVATE KEY-----\n"), data...),
+		"PEM headers":         pem.EncodeToMemory(&pem.Block{Type: pemType, Bytes: block.Bytes, Headers: map[string]string{"Comment": "key"}}),
+		"wrong version":       encode(pemType, wrongVersion),
+		"two keys":            append(bytes.Clone(data), data...),
+		"other type":          encode("PUBLIC KEY", block.Bytes),
+		"trailing data":       encode(pemType, append(bytes.Clone(block.Bytes), 0)),
+		"damaged key":         encode(pemType, damaged),
+		"other algorithm":     encode(pemType, wrongAlg),
 	} {
 		if _, err := ParsePEM(data); err == nil {
 			t.Errorf("%s: accepted", name)

@@ -191,22 +191,29 @@ func attestationHeaderFor(t testing.TB, root, inter *ca, key crypto.Signer, desc
 // keepStatus is set; the attest package tests the list itself.
 func newAttestationEnv(t *testing.T, keepStatus bool) (*env, *ca, *ca) {
 	t.Helper()
-	root := newRoot(t, "Attestation Root")
-	inter := root.intermediate(t, "Attestation Intermediate")
+	var root, inter *ca
 	e := newEnvWith(t, func(cfg map[string]any, dir string) {
-		cfg["key_attestation"] = map[string]any{
-			"roots_file":         writeFile(t, dir, "att-roots.pem", pemCert(root.cert)),
-			"status_url":         "https://status.example.org/attestation/status",
-			"app_package":        testAppPackage,
-			"app_signing_certs":  []string{hex.EncodeToString(testAppDigest)},
-			"verified_boot_keys": []string{hex.EncodeToString(testBootKey)},
-			"max_patch_age":      "2160h",
-		}
+		root, inter = attestationConfig(t, cfg, dir)
 	})
 	if !keepStatus {
 		e.svc.attestStatus = nil
 	}
 	return e, root, inter
+}
+
+func attestationConfig(t *testing.T, cfg map[string]any, dir string) (*ca, *ca) {
+	t.Helper()
+	root := newRoot(t, "Attestation Root")
+	inter := root.intermediate(t, "Attestation Intermediate")
+	cfg["key_attestation"] = map[string]any{
+		"roots_file":         writeFile(t, dir, "att-roots.pem", pemCert(root.cert)),
+		"status_url":         "https://status.example.org/attestation/status",
+		"app_package":        testAppPackage,
+		"app_signing_certs":  []string{hex.EncodeToString(testAppDigest)},
+		"verified_boot_keys": []string{hex.EncodeToString(testBootKey)},
+		"max_patch_age":      "2160h",
+	}
+	return root, inter
 }
 
 // postAttested is post with a Key-Attestation header.

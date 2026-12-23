@@ -12,11 +12,13 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nosini/eap-enroll-server/internal/openbao"
@@ -217,6 +219,54 @@ func TestServerProofIgnoresCredential(t *testing.T) {
 	// The device is disabled now.
 	c = proof("disabled device", renewed)
 	wantRefusal(t, "request of the disabled device", profile(c, renewed), 403, "device_disabled")
+}
+
+func TestServerProofSampling(t *testing.T) {
+	e, key := newProofEnv(t, nil)
+	c := e.dial(nil, nil)
+	pin := slhdsa.Fingerprint(key.Public())
+	// Leave room for one line without signing a full window of proofs.
+	for range sampleLimit - 1 {
+		e.svc.samplers["server_proof"].allow(e.time())
+	}
+	c.checkProof("logged", c.askProof(), pin)
+	c.checkProof("suppressed", c.askProof(), pin)
+	if n := e.events("server_proof"); n != 1 {
+		t.Errorf("logged %d proofs, want 1", n)
+	}
+	e.advance(sampleWindow)
+	c.checkProof("next window", c.askProof(), pin)
+	if n := suppressedCount(e.logs.String(), "server_proof_suppressed"); n != 1 {
+		t.Errorf("suppressed %d proofs, want 1", n)
+	}
+}
+
+func TestServerProofCancellation(t *testing.T) {
+	e, _ := newProofEnv(t, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := e.svc.prover.sign(ctx, nil); err != context.Canceled {
+		t.Fatalf("already canceled with a free slot: %v", err)
+	}
+
+	// Supply the handshake's server certificate as seen on the server.
+	state := e.dial(nil, nil).conn.ConnectionState()
+	state.LocalCertificate = [][]byte{state.PeerCertificates[0].Raw}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, estPrefix+"server/proof", nil)
+		req.TLS = &state
+		rec := httptest.NewRecorder()
+		e.svc.prover.slots = make(chan struct{}, 1)
+		e.svc.prover.slots <- struct{}{}
+		go e.svc.handleServerProof(rec, req)
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		if rec.Header().Get("Retry-After") != "" || e.events("server_proof_refused") != 0 || e.events("server_proof") != 0 {
+			t.Error("canceled proof counted as a refusal or success")
+		}
+	})
 }
 
 func TestServerProofLimits(t *testing.T) {

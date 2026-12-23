@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// Log sampling for floods of unauthenticated refusals: at most
+// Log sampling for floods of unauthenticated requests: at most
 // sampleLimit lines per sampleWindow are logged, the rest are counted
 // and reported once by the next logged line in a later window.
 const (
@@ -38,7 +38,7 @@ func newLogSampler(limit int, window time.Duration) *logSampler {
 // limit, by refusal reason or event (logSampled).
 func newSamplers() map[string]*logSampler {
 	m := make(map[string]*logSampler)
-	for _, name := range []string{"rate_limited", "busy", "bad_path", "pq_key_exchange_required", "cacerts"} {
+	for _, name := range []string{"rate_limited", "busy", "bad_path", "pq_key_exchange_required", "cacerts", "server_proof"} {
 		m[name] = newLogSampler(sampleLimit, sampleWindow)
 	}
 	return m

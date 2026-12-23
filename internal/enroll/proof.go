@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
@@ -57,12 +58,21 @@ func newServerProver(c *config.ServerSLHDSA) (*serverProver, error) {
 // sign makes one proof: the public key and the signature over message. It
 // waits for a free slot, but not longer than p.wait.
 func (p *serverProver) sign(ctx context.Context, message []byte) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, p.wait)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	wait, cancel := context.WithTimeout(ctx, p.wait)
 	defer cancel()
 	select {
 	case p.slots <- struct{}{}:
 		defer func() { <-p.slots }()
-	case <-ctx.Done():
+	case <-wait.Done():
+	}
+	// A slot and cancellation can become ready together.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if wait.Err() != nil {
 		return nil, fail(503, "busy", "too many server proofs in progress", nil)
 	}
 	sig, err := p.key.Sign(message)
@@ -96,6 +106,9 @@ func (s *Service) handleServerProof(w http.ResponseWriter, r *http.Request) {
 	}
 	proof, err := s.prover.sign(r.Context(), message)
 	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
 		var f *Failure
 		if errors.As(err, &f) && f.Reason == "busy" {
 			w.Header().Set("Retry-After", strconv.Itoa(proofBusyRetry))
@@ -103,7 +116,9 @@ func (s *Service) handleServerProof(w http.ResponseWriter, r *http.Request) {
 		s.refuse(w, r, event, err)
 		return
 	}
-	s.log.Info(event, "remote", r.RemoteAddr, "key_exchange", keyExchange(r))
+	s.logSampled(event, func(log *slog.Logger) {
+		log.Info(event, "remote", r.RemoteAddr, "key_exchange", keyExchange(r))
+	})
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.Itoa(len(proof)))
 	w.Header().Set("Cache-Control", "no-store")
