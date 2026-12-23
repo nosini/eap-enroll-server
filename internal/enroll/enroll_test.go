@@ -338,7 +338,7 @@ func TestCodeRateLimit(t *testing.T) {
 // counted. All of it happens under one lock, so concurrent attempts
 // can't pass the checks before a failure is counted.
 func TestCodeRefused(t *testing.T) {
-	l := newLimiter(postBurst)
+	l := newLimiter(postRate, postBurst)
 	now := time.Now()
 	for i := 0; i < codeFailLimit-1; i++ {
 		if ok, _, _ := l.codeRefused("c", now); !ok {
@@ -368,7 +368,7 @@ func TestCodeRefused(t *testing.T) {
 		t.Error("blocked attempts emptied the bucket")
 	}
 	// An empty bucket refuses without counting a failure.
-	l = newLimiter(postBurst)
+	l = newLimiter(postRate, postBurst)
 	for i := 0; i < postBurst; i++ {
 		l.allow("d", now)
 	}
@@ -400,7 +400,7 @@ func TestGlobalCodeFailuresWarning(t *testing.T) {
 }
 
 func TestLimiter(t *testing.T) {
-	l := newLimiter(postBurst)
+	l := newLimiter(postRate, postBurst)
 	now := time.Now()
 	for i := 0; i < postBurst; i++ {
 		if ok, _ := l.allow("a", now); !ok {
@@ -458,7 +458,7 @@ func TestCodeFailWindow(t *testing.T) {
 		return now.Before(l.clients[key].blockedUntil)
 	}
 	t0 := time.Now()
-	l := newLimiter(postBurst)
+	l := newLimiter(postRate, postBurst)
 	l.codeFailed("a", t0)
 	for range 3 {
 		l.codeFailed("a", t0.Add(codeFailWindow-time.Second))
@@ -472,7 +472,7 @@ func TestCodeFailWindow(t *testing.T) {
 		t.Error("8 failures around the end of a window: not blocked")
 	}
 
-	l = newLimiter(postBurst)
+	l = newLimiter(postRate, postBurst)
 	for i := range codeFailLimit + 3 {
 		now := t0.Add(time.Duration(i) * codeFailWindow / (codeFailLimit - 1))
 		l.codeFailed("b", now)
@@ -484,7 +484,7 @@ func TestCodeFailWindow(t *testing.T) {
 
 func TestLimiterFull(t *testing.T) {
 	now := time.Now()
-	l := newLimiter(postBurst)
+	l := newLimiter(postRate, postBurst)
 	l.max = 3
 	for _, k := range []string{"a", "b", "c"} {
 		if ok, _ := l.allow(k, now); !ok {
@@ -508,7 +508,7 @@ func TestLimiterFull(t *testing.T) {
 	}
 
 	// Blocked entries are evicted last.
-	l = newLimiter(postBurst)
+	l = newLimiter(postRate, postBurst)
 	l.max = 2
 	l.allow("blocked", now)
 	for i := 0; i < codeFailLimit; i++ {
@@ -529,7 +529,7 @@ func TestLimiterFull(t *testing.T) {
 	}
 
 	// Even a map full of blocked entries takes a new key.
-	l = newLimiter(postBurst)
+	l = newLimiter(postRate, postBurst)
 	l.max = 1
 	l.allow("one", now)
 	for i := 0; i < codeFailLimit; i++ {

@@ -52,6 +52,13 @@ CODE=$(python3 -c 'import sys,urllib.parse as u; print(u.parse_qs(u.urlparse(sys
 FP=$(openssl x509 -in pki/root.pem -outform DER | sha256sum | cut -c1-64)
 case "$URI" in *"ca=$FP"*) ok "setup URI has the root fingerprint";; *) bad "setup URI $URI";; esac
 
+# Server proof: the public key the link pins, then the signature.
+SLH=$(cat state/slh-dsa.fingerprint)
+case "$URI" in *"slh=$SLH"*) ok "setup URI has the server key's fingerprint";; *) bad "setup URI $URI";; esac
+check "server/proof" 200 "$(est proof server/proof -X POST)"
+check "server/proof length" 49920 "$(stat -c %s "$W/proof.out")"
+check "server/proof key" "$SLH" "$(head -c 64 "$W/proof.out" | sha256sum | cut -c1-64)"
+
 # Device credential on P-256.
 csr dev prime256v1
 check "device/simpleenroll" 200 "$(est dev device/simpleenroll -H "Authorization: Bearer $CODE" --data-binary @"$W/dev.csr")"

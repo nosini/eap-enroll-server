@@ -83,6 +83,17 @@ type KeyAttestation struct {
 	AppSigningCerts  []string `json:"app_signing_certs"`
 }
 
+// ServerSLHDSA is the service's own SLH-DSA key, which proves the service
+// to the phones (server/proof).
+type ServerSLHDSA struct {
+	// KeyFile is the active private key, PKCS#8 PEM.
+	KeyFile string `json:"key_file"`
+	// StandbyKey is the fingerprint (hex SHA-256 of the raw public key)
+	// of the key that replaces the active one; its private half is kept
+	// elsewhere.
+	StandbyKey string `json:"standby_key"`
+}
+
 // Config is the whole configuration file.
 type Config struct {
 	Listen            string   `json:"listen"`
@@ -111,6 +122,9 @@ type Config struct {
 	// and enrollments and renewals that don't register one. Without it,
 	// credentials that have an ML-DSA key still need it on every request.
 	RequireMLDSAKey bool `json:"require_ml_dsa_key"`
+	// ServerSLHDSA is optional; without it server/proof answers 404 and
+	// phones have nothing to pin.
+	ServerSLHDSA *ServerSLHDSA `json:"server_slh_dsa"`
 }
 
 // WifiKeyCurveNames are the curves wifi_key_curves may name, strongest
@@ -122,6 +136,9 @@ var hostname = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?
 
 // pathSegment matches a mount, role or KV path: no empty segments, no "..".
 var pathSegment = regexp.MustCompile(`^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$`)
+
+// fingerprint matches a lowercase hex SHA-256, as phones compare it.
+var fingerprint = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // URLParts says which optional parts CheckHTTPSURL allows.
 type URLParts int
@@ -308,6 +325,18 @@ func (c *Config) validate() error {
 			errs = append(errs, errors.New("wifi_profile.server_domain must be a DNS name"))
 		}
 		file("wifi_profile.server_ca_file", p.ServerCAFile, false)
+	}
+	if k := c.ServerSLHDSA; k != nil {
+		file("server_slh_dsa.key_file", k.KeyFile, false)
+		secretFile("server_slh_dsa.key_file", k.KeyFile)
+		if k.StandbyKey != "" && !fingerprint.MatchString(k.StandbyKey) {
+			errs = append(errs, errors.New("server_slh_dsa.standby_key must be a lowercase hex SHA-256 (64 digits)"))
+		}
+		// Phones learn about a new key only from wifi/profile; without
+		// one, rotating the key would lock them all out.
+		if c.WifiProfile == nil {
+			errs = append(errs, errors.New("server_slh_dsa requires wifi_profile"))
+		}
 	}
 	if a := c.KeyAttestation; a != nil {
 		file("key_attestation.roots_file", a.RootsFile, false)

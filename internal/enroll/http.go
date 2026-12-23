@@ -79,6 +79,9 @@ func (s *Service) Handler() (http.Handler, error) {
 		return nil, err
 	}
 	mux := http.NewServeMux()
+	if s.prover != nil {
+		mux.HandleFunc("POST "+estPrefix+"server/proof", s.handleServerProof)
+	}
 	mux.HandleFunc("GET "+estPrefix+"wifi/cacerts", s.static(wifiCA))
 	mux.HandleFunc("GET "+estPrefix+"device/cacerts", s.static(deviceCA))
 	mux.HandleFunc("POST "+estPrefix+"device/simpleenroll", s.handleDeviceEnroll)
@@ -86,7 +89,11 @@ func (s *Service) Handler() (http.Handler, error) {
 	mux.HandleFunc("POST "+estPrefix+"device/simplereenroll", s.handleEnroll("reenroll_device", s.deviceProfile()))
 	mux.HandleFunc("POST "+estPrefix+"wifi/confirm", s.authenticated("confirm_wifi", maxConfirmBody, s.handleConfirm))
 	if s.cfg.WifiProfile != nil {
-		profile, err := profileBody(s.cfg.WifiProfile, s.cfg.WifiKeyCurves)
+		var pins []string
+		if s.prover != nil {
+			pins = s.prover.pins
+		}
+		profile, err := profileBody(s.cfg.WifiProfile, s.cfg.WifiKeyCurves, pins)
 		if err != nil {
 			return nil, err
 		}
@@ -712,14 +719,16 @@ type wifiProfile struct {
 	ServerCACertificates [][]byte `json:"server_ca_certificates"`
 	// WifiKeyCurves are the curves accepted for Wi-Fi keys, strongest first.
 	WifiKeyCurves []string `json:"wifi_key_curves"`
+	// ServerSLHDSAKeys are the fingerprints phones pin for server/proof.
+	ServerSLHDSAKeys []string `json:"server_slh_dsa_keys,omitempty"`
 }
 
-func profileBody(p *config.WifiProfile, curves []string) ([]byte, error) {
+func profileBody(p *config.WifiProfile, curves, serverKeys []string) ([]byte, error) {
 	certs, err := config.ReadCertificates(p.ServerCAFile)
 	if err != nil {
 		return nil, err
 	}
-	body := wifiProfile{SSID: p.SSID, ServerDomain: p.ServerDomain}
+	body := wifiProfile{SSID: p.SSID, ServerDomain: p.ServerDomain, ServerSLHDSAKeys: serverKeys}
 	for _, name := range config.WifiKeyCurveNames {
 		if slices.Contains(curves, name) {
 			body.WifiKeyCurves = append(body.WifiKeyCurves, name)
@@ -892,7 +901,8 @@ func (s *Service) Server() (*http.Server, error) {
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
-		// Anyone can hold a connection this long.
+		// Between server/proof and the request it is for, the phone only
+		// signs. Anyone can hold a connection this long.
 		IdleTimeout:    30 * time.Second,
 		MaxHeaderBytes: maxHeaderBytes,
 		ErrorLog:       errorLog,

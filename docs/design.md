@@ -79,6 +79,12 @@ the phone's keystore and that only this service trusts.
   bound to the TLS connection by an exporter value ([ML-DSA
   keys](#ml-dsa-keys)). Using a credential takes both keys; someone who
   can forge the EC key alone gets only 401 `bad_signature`.
+- With `server_slh_dsa`, the service proves itself to the phone with an
+  SLH-DSA signature over each connection ([Server
+  proof](#server-proof)). The TLS certificate alone rests on elliptic
+  curves or RSA, and whoever forges it could take a setup code or send a
+  `wifi/profile` with a RADIUS CA of their own. The phones' signatures
+  protect only the service.
 - The phone learns which CA to trust for the service from the QR code
   (fingerprint), not on first use.
 - The username in a certificate always comes from the service's records
@@ -406,6 +412,41 @@ would live in StrongBox and the TEE anyway), and Go's crypto/x509 and
 crypto/tls don't implement them. TLS client authentication with the EC
 key plus the exporter-bound ML-DSA signature already requires both.
 
+## Server proof
+
+`server/proof` answers with the service's SLH-DSA public key and a
+signature over the version 2 message with purpose `server`: the TLS
+exporter value and the server certificate of this connection. The app
+sends it first on every connection. The exporter value makes it worthless
+on any other connection.
+
+- It takes no notice of the client certificate. The app must not act on
+  anything it hears before the proof, so a refusal there would be useless
+  to it. Asking for a proof isn't using the credential: it neither
+  retires an older credential nor counts as reuse of a superseded one.
+- It signs the certificate of the connection's handshake
+  (`ConnectionState.LocalCertificate`), not the configured one, which may
+  have been reloaded since.
+- Each proof costs about 50 ms of CPU time and anyone can ask for one.
+  Two are signed at a time; a request that waits more than 5 seconds for
+  its turn gets 503 `busy`. The limit per client address is under [Rate
+  limits](#rate-limits).
+- An idle connection is closed after 30 seconds. The phone only signs
+  between the proof and its request, and anyone can hold a connection
+  this long.
+- The key file is checked at start by signing and verifying: phones that
+  pin a key whose signatures don't verify would be locked out.
+- The key is separate from the TLS key and is read only at start.
+  `wifi/profile` lists its fingerprint and the standby key's. The
+  standby's private half isn't on the server, so taking over the server
+  doesn't reveal it. Whoever has a lost active key can still fool phones
+  that haven't fetched the new list, but only with a forged TLS
+  certificate as well.
+
+Signing every answer instead would save a round trip, but errors matter to
+the app as much as successes (a 403 can mean a disabled device), and some
+are written by Go's HTTP server itself. One proof covers them all.
+
 ## Rate limits
 
 In memory, for unauthenticated requests, per client IP address (IPv6 per
@@ -423,6 +464,11 @@ In memory, for unauthenticated requests, per client IP address (IPv6 per
   `code_failures_high` warning per window. They never stop enrollment: a
   usable code has 160 bits of entropy and is an unguessable secret, so it
   bypasses the per-IP limits (bucket and block).
+
+`server/proof` has a bucket of its own per client address: 30 per
+minute, burst 30. A phone asks once per connection and may share its
+address with others; the rate is still less than 3% of a CPU core per
+address.
 
 Requests with a device credential are limited per device instead, with
 the same rate but a burst of 10 (setting up a phone takes several
@@ -470,7 +516,7 @@ logged line's window reports the count in one
 `rate_limited_suppressed` event, so a flood of them cannot drown the
 audit events around it. The same sampling applies, each with its own
 count and `<name>_suppressed` event, to the other lines anyone can cause
-without limit: the refusal `bad_path`. It also applies to over-limit
+without limit: the refusals `busy` and `bad_path`. It also applies to over-limit
 connection refusals (`connection_refused`, with
 `connection_refused_suppressed` for the dropped count).
 
@@ -478,12 +524,13 @@ connection refusals (`connection_refused`, with
 
 JSON lines on standard error (the journal): `code_created`,
 `enroll_device`, `enroll_wifi`, `reenroll_device`, `confirm_wifi`,
+`server_proof`,
 `certificate_issued`, `device_disabled`, `cert_revoked`,
 `device_deleted`, `credential_reuse`, `unused_credentials_superseded`,
 `disable_failed`, `revoke_failed`,
 `code_failures_high`, `rate_limited_suppressed`, `connection_refused`,
 `connection_refused_suppressed`, `tls_handshake_errors_suppressed`,
-`bad_path_suppressed`,
+`busy_suppressed`, `bad_path_suppressed`,
 and `<event>_refused` with a
 `reason`: `bad_code`, `code_used`, `code_expired`, `no_code`,
 `no_client_cert`, `unknown_cert`, `expired_cert`, `user_disabled`,
@@ -491,7 +538,7 @@ and `<event>_refused` with a
 `rate_limited`, `too_many_certificates`, `bad_request`, `bad_csr`,
 `body_too_large`, `bad_attestation`, `attestation_refused`,
 `bad_ml_dsa_key`, `bad_signature`, `ml_dsa_key_required`,
-`bad_path`,
+`bad_path`, `busy`,
 `attestation_status_unavailable`, `unknown_serial`, `revoked_serial`,
 `expired_serial`, `openbao_error`, `openbao_wrong_certificate`,
 `store_error`, `internal_error` or `unsupported_media_type`. Failed

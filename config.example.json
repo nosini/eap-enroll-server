@@ -25,6 +25,10 @@
     "require_strongbox": false
   },
   "require_ml_dsa_key": true,
+  "server_slh_dsa": {
+    "key_file": "/etc/eap-enroll/slh-dsa.pem",
+    "standby_key": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
   "wifi_key_curves": ["P-384"],
   "wifi_profile": {
     "ssid": "Example Net",

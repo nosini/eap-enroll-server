@@ -90,6 +90,8 @@ bao write auth/approle/role/elsewhere token_policies=eap-enroll secret_id_bound_
 bao read -field=role_id auth/approle/role/elsewhere/role-id >state/elsewhere-role-id
 bao write -f -field=secret_id auth/approle/role/elsewhere/secret-id >state/elsewhere-secret-id
 
+rm -f state/slh-dsa.pem
+bin/eap-enroll server-key -new state/slh-dsa.pem >state/slh-dsa.fingerprint
 cat >state/config.json <<EOF
 {
   "listen": "127.0.0.1:8443",
@@ -109,6 +111,7 @@ cat >state/config.json <<EOF
     "server_domain": "radius.example.org",
     "server_ca_file": "$D/pki/root.pem"
   },
+  "server_slh_dsa": {"key_file": "$D/state/slh-dsa.pem"},
   "openbao": {
     "address": "https://127.0.0.1:8200",
     "ca_file": "$D/baotls/vault-ca.pem",

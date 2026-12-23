@@ -371,3 +371,51 @@ func TestReadCertificatesStrict(t *testing.T) {
 		}
 	}
 }
+
+func TestServerSLHDSA(t *testing.T) {
+	profile := map[string]any{"ssid": "Example Net", "server_domain": "radius.example.org"}
+	for name, c := range map[string]struct {
+		change func(v map[string]any, key string)
+		want   string // part of the error, "" for none
+	}{
+		"key and standby": {func(v map[string]any, key string) {
+			v["server_slh_dsa"] = map[string]any{"key_file": key, "standby_key": strings.Repeat("0a", 32)}
+		}, ""},
+		"no standby": {func(v map[string]any, key string) {
+			v["server_slh_dsa"] = map[string]any{"key_file": key}
+		}, ""},
+		"no key file": {func(v map[string]any, _ string) {
+			v["server_slh_dsa"] = map[string]any{}
+		}, "server_slh_dsa.key_file is required"},
+		"uppercase standby": {func(v map[string]any, key string) {
+			v["server_slh_dsa"] = map[string]any{"key_file": key, "standby_key": strings.Repeat("0A", 32)}
+		}, "standby_key"},
+		"short standby": {func(v map[string]any, key string) {
+			v["server_slh_dsa"] = map[string]any{"key_file": key, "standby_key": "0a"}
+		}, "standby_key"},
+		"readable key file": {func(v map[string]any, key string) {
+			os.Chmod(key, 0o644)
+			v["server_slh_dsa"] = map[string]any{"key_file": key}
+		}, "0640 or stricter"},
+		"no wifi_profile": {func(v map[string]any, key string) {
+			v["server_slh_dsa"] = map[string]any{"key_file": key}
+			delete(v, "wifi_profile")
+		}, "server_slh_dsa requires wifi_profile"},
+	} {
+		dir, v := valid(t)
+		key := filepath.Join(dir, "slh")
+		if err := os.WriteFile(key, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p := map[string]any{"server_ca_file": key}
+		for k, x := range profile {
+			p[k] = x
+		}
+		v["wifi_profile"] = p
+		c.change(v, key)
+		_, err := Load(write(t, dir, v))
+		if (c.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("%s: %v, want %q", name, err, c.want)
+		}
+	}
+}

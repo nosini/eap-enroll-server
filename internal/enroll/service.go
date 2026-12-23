@@ -80,6 +80,7 @@ type Service struct {
 	fingerprint   string
 	limits        *limiter // per client address
 	devices       *limiter // per device, for authenticated requests
+	proofs        *limiter // per client address, for server/proof
 	samplers      map[string]*logSampler
 	handshakeLog  *logSampler
 	connLog       *logSampler
@@ -87,6 +88,7 @@ type Service struct {
 	deviceIssuers []*x509.Certificate
 	attestation   *attest.Policy
 	attestStatus  *attest.StatusList
+	prover        *serverProver // nil without server_slh_dsa
 }
 
 // New creates the service.
@@ -123,9 +125,16 @@ func New(cfg *config.Config, st *store.Store, bao *openbao.Client, log *slog.Log
 			return nil, err
 		}
 	}
+	var prover *serverProver
+	if cfg.ServerSLHDSA != nil {
+		if prover, err = newServerProver(cfg.ServerSLHDSA); err != nil {
+			return nil, err
+		}
+	}
 	return &Service{
 		cfg: cfg, store: st, bao: bao, log: log, now: time.Now, fingerprint: fp,
-		limits: newLimiter(postBurst), devices: newLimiter(deviceBurst),
+		limits: newLimiter(postRate, postBurst), devices: newLimiter(postRate, deviceBurst),
+		proofs: newLimiter(proofRate, proofBurst), prover: prover,
 		samplers:     newSamplers(),
 		handshakeLog: newLogSampler(sampleLimit, sampleWindow),
 		connLog:      newLogSampler(sampleLimit, sampleWindow),
@@ -160,6 +169,9 @@ func (s *Service) SetupURI(code string) string {
 	q.Set("url", s.cfg.PublicURL)
 	q.Set("ca", s.fingerprint)
 	q.Set("code", code)
+	if s.prover != nil {
+		q.Set("slh", s.prover.pins[0])
+	}
 	return "eapenroll://setup?" + q.Encode()
 }
 

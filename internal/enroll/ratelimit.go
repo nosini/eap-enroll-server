@@ -24,6 +24,13 @@ const (
 	// retries). What a device can be issued is capped separately.
 	deviceBurst = 10
 
+	// server/proof: a token bucket of its own per client. A phone asks
+	// for a proof on every connection, one per request, and may share its
+	// address with others; at this rate one address costs less than 3% of
+	// a CPU core.
+	proofRate  = 30.0 / 60
+	proofBurst = 30
+
 	// Wrong, used or expired codes: a client with codeFailLimit failures
 	// within codeFailWindow (any such span, not fixed windows) is blocked
 	// for codeBlock.
@@ -61,6 +68,7 @@ type limiter struct {
 	mu           sync.Mutex
 	clients      map[string]*clientState
 	max          int     // maxClients, lower in tests
+	rate         float64 // tokens per second
 	burst        float64 // bucket size
 	lastSweep    time.Time
 	globalFails  int
@@ -68,8 +76,8 @@ type limiter struct {
 	globalWarned bool
 }
 
-func newLimiter(burst float64) *limiter {
-	return &limiter{clients: make(map[string]*clientState), max: maxClients, burst: burst}
+func newLimiter(rate, burst float64) *limiter {
+	return &limiter{clients: make(map[string]*clientState), max: maxClients, rate: rate, burst: burst}
 }
 
 // clientKey groups IPv6 clients by /64, since one host usually has a
@@ -160,11 +168,11 @@ func (l *limiter) allow(key string, now time.Time) (bool, time.Duration) {
 // entry's last update; the bucket then neither refills nor goes back.
 func (l *limiter) take(s *clientState, now time.Time) (bool, time.Duration) {
 	if elapsed := now.Sub(s.last); elapsed > 0 {
-		s.tokens = min(l.burst, s.tokens+elapsed.Seconds()*postRate)
+		s.tokens = min(l.burst, s.tokens+elapsed.Seconds()*l.rate)
 		s.last = now
 	}
 	if s.tokens < 1 {
-		return false, time.Duration((1-s.tokens)/postRate*float64(time.Second)) + time.Second
+		return false, time.Duration((1-s.tokens)/l.rate*float64(time.Second)) + time.Second
 	}
 	s.tokens--
 	return true, 0

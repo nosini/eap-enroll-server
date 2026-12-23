@@ -45,14 +45,47 @@ fields are errors.
 | `wifi_key_curves` | Curves accepted for Wi-Fi keys: `P-384`, `P-521` or both (default `["P-384"]`). Sent to the phones in `wifi/profile`; a phone uses the strongest it can make. The RADIUS role must sign all of them. P-521 needs EAP-TLS 1.3 on the RADIUS server: phones with a P-521 key don't fall back to TLS 1.2. |
 | `key_attestation` | Optional: require Android hardware key attestation for device credentials. `roots_file` (PEM, required; [deploy/attestation-roots.pem](deploy/attestation-roots.pem) holds Google's current roots), `status_url` (required: Google's public revocation list), `app_package` and `app_signing_certs` (required: the app and its signing certificates, hex SHA-256), `verified_boot_keys` (hex; the only OS keys accepted with `SelfSigned` boot, such as GrapheneOS's; `Verified` boot needs none), `max_patch_age` (optional Go duration, at least `744h`: the oldest security patch level accepted) and `require_strongbox` (for the device credential's EC key; the ML-DSA key is always in the TEE). Wi-Fi certificates are unaffected. |
 | `require_ml_dsa_key` | Require every device credential to have an ML-DSA-87 key that signs its requests (default `false`). With `true`, phones whose app or Android version can't make the key can't enroll, and devices enrolled without one are refused at once and need a new code. Without it, devices that have a key still need it on every request. |
+| `server_slh_dsa` | Optional, needs `wifi_profile`: the service's own SLH-DSA-SHA2-256f key, with which it proves itself to the phones (see [Server key](#server-key)). `key_file` is the active private key; `standby_key` (optional) is the fingerprint of the next one. Read at start. |
 | `openbao.*` | Address (`https://host[:port]`, optionally with a path; no user info, query or `#`), CA file (required: the only CA trusted for OpenBao), optional TLS server name, AppRole role ID and secret ID files, and the mounts, roles and KV path (defaults as in the example). |
 
 [deploy/eap-enroll.service](deploy/eap-enroll.service) is an example
 systemd unit.
 
+## Server key
+
+With `server_slh_dsa`, the setup link names the fingerprint of the
+service's SLH-DSA key. The phones then send nothing, not even the setup
+code, before the service has signed their connection with it. So a forged
+TLS certificate isn't enough to pose as the service.
+
+Create the active key on the server, and a standby key on another machine,
+where its file stays offline:
+
+```sh
+sudo eap-enroll server-key -new /etc/eap-enroll/slh-dsa.pem
+sudo chown root:eap-enroll /etc/eap-enroll/slh-dsa.pem
+sudo chmod 0640 /etc/eap-enroll/slh-dsa.pem
+
+# On the other machine; prints the fingerprint for standby_key:
+eap-enroll server-key -new standby.pem
+```
+
+Without `-new`, the command prints the fingerprint of an existing file.
+OpenSSL 3.5 key files (`openssl genpkey -algorithm SLH-DSA-SHA2-256f`)
+work too.
+
+To rotate, or at once when the active key may have leaked: create a new
+standby key, install the old standby key as `key_file`, put the new
+fingerprint in `standby_key` and restart the service. Phones fetch the
+fingerprints with every Wi-Fi renewal, so leave at least one Wi-Fi
+certificate lifetime between two planned rotations. A phone that missed
+two rotations needs a new setup link, and so does every phone with a pin
+if `server_slh_dsa` is removed or both keys are lost.
+
 ## Admin commands
 
-All take `-config FILE` and write their audit events to standard error.
+All but `server-key` take `-config FILE`. They write their audit events to
+standard error.
 
 ```sh
 # One-time code for an enabled user, shown as a QR code:
