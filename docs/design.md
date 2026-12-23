@@ -569,23 +569,24 @@ OpenBao response bodies (only status and OpenBao's error strings).
 SQLite (WAL) with three tables: one-time codes (hash, user, label,
 expiry, used), devices (ID, user, label, created, disabled), and issued
 certificates (kind, serial, device, expiry, revoked, and for device
-credentials first use, superseded and the ML-DSA key). The schema has a version and is
-migrated when the service or an admin command opens an older database.
-The server and the admin commands use the same file and wait up to 10
-seconds for each other's locks, also when they open a new or older
-database at the same time. Connections run with `secure_delete(1)`, so
-deleted content is zeroed instead of left in free pages, and the pool
-holds at most eight connections: transactions are short and never ask
-the pool for a second connection while holding one. An ML-DSA key is
-unique across all certificates (a partial unique index on
-`mldsa_key` in schema version 4): recording a certificate whose key
-is already recorded, on the same device or another, is refused as a
-reused key (400 `bad_ml_dsa_key`). The service looks the key up before
-OpenBao signs, and before a first enrollment uses up its code; the
-index decides between racing requests. The migration that adds the index fails and leaves
-the data untouched if existing rows already repeat a key. Expired
-codes are deleted at start and hourly; disabled devices only by
-`eap-enroll prune`.
+credentials first use, superseded and the ML-DSA and SLH-DSA keys). The
+schema has a version and is migrated when the service or an admin
+command opens an older database. The server and the admin commands use
+the same file and wait up to 10 seconds for each other's locks, also
+when they open a new or older database at the same time. Connections run
+with `secure_delete(1)`, so deleted content is zeroed instead of left in
+free pages, and the pool holds at most eight connections: transactions
+are short and never ask the pool for a second connection while holding
+one. An ML-DSA key is unique across all certificates (a partial unique
+index on `mldsa_key` in schema version 4): recording a certificate whose
+key is already recorded, on the same device or another, is refused as a
+reused key (400 `bad_ml_dsa_key`). The same goes for SLH-DSA keys
+(`slhdsa_key`, 400 `bad_slh_dsa_key`). The service looks the key up
+before OpenBao signs, and before a first enrollment uses up its code;
+the index decides between racing requests. The migration that adds the
+index fails and leaves the data untouched if existing rows already
+repeat a key. Expired codes are deleted at start and hourly; disabled
+devices only by `eap-enroll prune`.
 
 ## Dependencies
 

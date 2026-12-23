@@ -36,6 +36,8 @@ var (
 	// ErrMLDSAKeyReused means the ML-DSA key is already recorded for
 	// another certificate; keys are unique across all devices.
 	ErrMLDSAKeyReused = errors.New("ML-DSA key already used by another certificate")
+	// ErrSLHDSAKeyReused is the same for SLH-DSA keys.
+	ErrSLHDSAKeyReused = errors.New("SLH-DSA key already used by another certificate")
 )
 
 // Certificate kinds.
@@ -64,7 +66,7 @@ func limits(kind string) (valid, issued int) {
 }
 
 // schemaVersion is stored in PRAGMA user_version.
-const schemaVersion = 4
+const schemaVersion = 5
 
 // schema creates the current version in an empty database.
 var schema = []string{
@@ -93,10 +95,12 @@ var schema = []string{
 		used INTEGER,
 		superseded INTEGER,
 		mldsa_key BLOB,
+		slhdsa_key BLOB,
 		PRIMARY KEY (kind, serial)
 	) STRICT`,
 	`CREATE INDEX certificates_device ON certificates(device_id)`,
 	`CREATE UNIQUE INDEX certificates_mldsa_key ON certificates(mldsa_key) WHERE mldsa_key IS NOT NULL`,
+	`CREATE UNIQUE INDEX certificates_slhdsa_key ON certificates(slhdsa_key) WHERE slhdsa_key IS NOT NULL`,
 }
 
 // migrations[v] brings a database from version v+1 to v+2.
@@ -120,6 +124,12 @@ var migrations = [][]string{
 	{
 		`CREATE UNIQUE INDEX certificates_mldsa_key ON certificates(mldsa_key) WHERE mldsa_key IS NOT NULL`,
 	},
+	// 4 -> 5: device credentials may have an SLH-DSA key as well, which
+	// also belongs to one credential only.
+	{
+		`ALTER TABLE certificates ADD COLUMN slhdsa_key BLOB`,
+		`CREATE UNIQUE INDEX certificates_slhdsa_key ON certificates(slhdsa_key) WHERE slhdsa_key IS NOT NULL`,
+	},
 }
 
 // Device is a registered phone.
@@ -136,7 +146,8 @@ type Device struct {
 // device credentials: when the credential first authenticated, and when
 // a newer one took its place, after which presenting it is reuse.
 // MLDSAKey is a device credential's ML-DSA public key (DER
-// SubjectPublicKeyInfo), nil if it has none.
+// SubjectPublicKeyInfo) and SLHDSAKey its SLH-DSA public key (raw, 64
+// bytes), nil if it has none.
 type Certificate struct {
 	Serial     string
 	Kind       string
@@ -147,6 +158,7 @@ type Certificate struct {
 	Used       *time.Time
 	Superseded *time.Time
 	MLDSAKey   []byte
+	SLHDSAKey  []byte
 }
 
 // Store is an open database.
@@ -389,10 +401,13 @@ func (s *Store) AddCertificate(ctx context.Context, c Certificate, presented str
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO certificates (serial, kind, device_id, issued, not_after, mldsa_key) VALUES (?, ?, ?, ?, ?, ?)`,
-		c.Serial, c.Kind, c.DeviceID, unix(c.Issued), unix(c.NotAfter), c.MLDSAKey); err != nil {
-		if isMLDSAKeyReused(err) {
+		`INSERT INTO certificates (serial, kind, device_id, issued, not_after, mldsa_key, slhdsa_key) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		c.Serial, c.Kind, c.DeviceID, unix(c.Issued), unix(c.NotAfter), c.MLDSAKey, c.SLHDSAKey); err != nil {
+		if isKeyReused(err, "mldsa_key") {
 			return nil, fmt.Errorf("%w: ML-DSA key already recorded for another certificate", ErrMLDSAKeyReused)
+		}
+		if isKeyReused(err, "slhdsa_key") {
+			return nil, fmt.Errorf("%w: SLH-DSA key already recorded for another certificate", ErrSLHDSAKeyReused)
 		}
 		return nil, err
 	}
@@ -404,12 +419,12 @@ func (s *Store) AddCertificate(ctx context.Context, c Certificate, presented str
 	return superseded, tx.Commit()
 }
 
-// isMLDSAKeyReused reports whether err is the unique-index violation on
-// certificates(mldsa_key), as opposed to a reused (kind, serial) key.
-func isMLDSAKeyReused(err error) bool {
+// isKeyReused reports whether err is the unique-index violation on the
+// key column of certificates, as opposed to a reused (kind, serial) key.
+func isKeyReused(err error, column string) bool {
 	var se *sqlite.Error
 	return errors.As(err, &se) && se.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE &&
-		strings.Contains(err.Error(), "mldsa_key")
+		strings.Contains(err.Error(), "certificates."+column)
 }
 
 // MLDSAKeyUsed reports whether any certificate, of any device and in
@@ -417,6 +432,13 @@ func isMLDSAKeyReused(err error) bool {
 func (s *Store) MLDSAKeyUsed(ctx context.Context, key []byte) (bool, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM certificates WHERE mldsa_key = ?`, key).Scan(&n)
+	return n > 0, err
+}
+
+// SLHDSAKeyUsed is MLDSAKeyUsed for an SLH-DSA key.
+func (s *Store) SLHDSAKeyUsed(ctx context.Context, key []byte) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM certificates WHERE slhdsa_key = ?`, key).Scan(&n)
 	return n > 0, err
 }
 
@@ -499,9 +521,9 @@ func readCertificate(ctx context.Context, q queryer, kind, serial string) (Certi
 		revoked, used, superseded sql.NullInt64
 	)
 	err := q.QueryRowContext(ctx,
-		`SELECT serial, kind, device_id, issued, not_after, revoked, used, superseded, mldsa_key
+		`SELECT serial, kind, device_id, issued, not_after, revoked, used, superseded, mldsa_key, slhdsa_key
 		 FROM certificates WHERE kind = ? AND serial = ?`,
-		kind, serial).Scan(&c.Serial, &c.Kind, &c.DeviceID, &issued, &notAfter, &revoked, &used, &superseded, &c.MLDSAKey)
+		kind, serial).Scan(&c.Serial, &c.Kind, &c.DeviceID, &issued, &notAfter, &revoked, &used, &superseded, &c.MLDSAKey, &c.SLHDSAKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Certificate{}, ErrNotFound
 	}

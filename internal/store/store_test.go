@@ -930,3 +930,74 @@ func TestMigrateVersion3DuplicateMLDSAKeyFails(t *testing.T) {
 		t.Errorf("after failed migration: version %d, certificates %d, index %d; want 3, 2, 0", version, count, indexes)
 	}
 }
+
+// Version 5 adds the SLH-DSA key. Credentials from before have none, and
+// a key belongs to one credential only.
+func TestMigrateFromVersion4(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "enroll.db")
+	createVersion3(t, path,
+		`INSERT INTO certificates VALUES ('a', 'device', 'd', 1, 9999999999, NULL, 2, NULL, x'0a0b')`,
+		`CREATE UNIQUE INDEX certificates_mldsa_key ON certificates(mldsa_key) WHERE mldsa_key IS NOT NULL`,
+	)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`PRAGMA user_version = 4`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	testSLHDSAKeys(t, s, "a")
+}
+
+func TestSLHDSAKeys(t *testing.T) {
+	s := newTestStore(t)
+	if _, err := s.db.Exec(`INSERT INTO devices VALUES ('d', 'alice', 'Phone', 1, NULL);
+		INSERT INTO certificates (serial, kind, device_id, issued, not_after, mldsa_key)
+		VALUES ('a', 'device', 'd', 1, 9999999999, x'0a0b')`); err != nil {
+		t.Fatal(err)
+	}
+	testSLHDSAKeys(t, s, "a")
+}
+
+// testSLHDSAKeys tests a store with device d and its credential serial,
+// which has the ML-DSA key 0a0b and no SLH-DSA key.
+func testSLHDSAKeys(t *testing.T, s *Store, serial string) {
+	t.Helper()
+	ctx := context.Background()
+	if c, err := s.Certificate(ctx, KindDevice, serial); err != nil || c.SLHDSAKey != nil || len(c.MLDSAKey) != 2 {
+		t.Errorf("credential without SLH-DSA key: %+v %v", c, err)
+	}
+	add := func(serial string, mldsa, slhdsa []byte) error {
+		now := time.Now()
+		_, err := s.AddCertificate(ctx, Certificate{Serial: serial, Kind: KindDevice, DeviceID: "d",
+			Issued: now, NotAfter: now.Add(time.Hour), MLDSAKey: mldsa, SLHDSAKey: slhdsa}, "")
+		return err
+	}
+	key := []byte{1, 2, 3}
+	if err := add("b", []byte{4}, key); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := s.Certificate(ctx, KindDevice, "b"); err != nil || string(c.SLHDSAKey) != string(key) {
+		t.Errorf("stored key: %+v %v", c, err)
+	}
+	if err := add("c", []byte{5}, key); !errors.Is(err, ErrSLHDSAKeyReused) {
+		t.Errorf("reused SLH-DSA key: %v", err)
+	}
+	if err := add("c", []byte{4}, []byte{6}); !errors.Is(err, ErrMLDSAKeyReused) {
+		t.Errorf("reused ML-DSA key: %v", err)
+	}
+	for _, c := range []struct {
+		key  []byte
+		want bool
+	}{{key, true}, {[]byte{6}, false}} {
+		if used, err := s.SLHDSAKeyUsed(ctx, c.key); err != nil || used != c.want {
+			t.Errorf("key %x used: %v %v", c.key, used, err)
+		}
+	}
+}
