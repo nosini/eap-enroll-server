@@ -46,8 +46,8 @@ fields are errors.
 | `key_attestation` | Optional: require Android hardware key attestation for device credentials. `roots_file` (PEM, required; [deploy/attestation-roots.pem](deploy/attestation-roots.pem) holds Google's current roots), `status_url` (required: Google's public revocation list), `app_package` and `app_signing_certs` (required: the app and its signing certificates, hex SHA-256), `verified_boot_keys` (hex; the only OS keys accepted with `SelfSigned` boot, such as GrapheneOS's; `Verified` boot needs none), `max_patch_age` (optional Go duration, at least `744h`: the oldest security patch level accepted) and `require_strongbox` (for the device credential's EC key; the ML-DSA key is always in the TEE). Wi-Fi certificates are unaffected. |
 | `require_ml_dsa_key` | Require every device credential to have an ML-DSA-87 key that signs its requests (default `false`). With `true`, phones whose app or Android version can't make the key can't enroll, and devices enrolled without one are refused at once and need a new code. Without it, devices that have a key still need it on every request. |
 | `server_slh_dsa` | Optional, needs `wifi_profile`: the service's own SLH-DSA-SHA2-256f key, with which it proves itself to the phones (see [Server key](#server-key)). `key_file` is the active private key; `standby_key` (optional) is the fingerprint of the next one. Read at start. |
-| `require_slh_dsa_key` | The same as `require_ml_dsa_key` for an SLH-DSA key (default `false`). Needs `server_slh_dsa`. |
-| `require_pq_key_exchange` | Refuse connections whose key exchange has no ML-KEM (default `false`). |
+| `require_slh_dsa_key` | The same as `require_ml_dsa_key` for an SLH-DSA key (default `false`). Needs `server_slh_dsa`. Read [Requirements on enrolled phones](#requirements-on-enrolled-phones) first. |
+| `require_pq_key_exchange` | Refuse connections whose key exchange has no ML-KEM (default `false`). Read [Requirements on enrolled phones](#requirements-on-enrolled-phones) first. |
 | `openbao.*` | Address (`https://host[:port]`, optionally with a path; no user info, query or `#`), CA file (required: the only CA trusted for OpenBao), optional TLS server name, AppRole role ID and secret ID files, and the mounts, roles and KV path (defaults as in the example). |
 
 [deploy/eap-enroll.service](deploy/eap-enroll.service) is an example
@@ -83,6 +83,25 @@ fingerprints with every Wi-Fi renewal, so leave at least one Wi-Fi
 certificate lifetime between two planned rotations. A phone that missed
 two rotations needs a new setup link, and so does every phone with a pin
 if `server_slh_dsa` is removed or both keys are lost.
+
+## Requirements on enrolled phones
+
+`require_pq_key_exchange` and `require_slh_dsa_key` answer phones that
+don't meet them with a 403. App version 0.8.0 takes every 403 with a
+reason it doesn't know as "device disabled": it stops renewing until it
+gets a new setup link, even if the setting is turned off again. So, in
+this order:
+
+1. Configure `server_slh_dsa`.
+2. Update the app on all phones to a version that supports SLH-DSA.
+3. Before `require_pq_key_exchange`: check that no phone still uses a key
+   exchange without ML-KEM. Every request a phone makes is logged with
+   `key_exchange`; `CurveP384` and `CurveP521` have none.
+4. Before `require_slh_dsa_key`: besides the update, every phone must have
+   renewed to a device credential with an SLH-DSA key. The
+   `enroll_device` and `reenroll_device` log lines show it as
+   `slh_dsa_key`, which is `false` without one. A phone whose credential
+   has no key when this is turned on needs a new setup link.
 
 ## Admin commands
 
