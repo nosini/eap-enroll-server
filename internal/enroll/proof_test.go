@@ -271,6 +271,30 @@ func TestServerProofLimits(t *testing.T) {
 	c.checkProof("after the wait", c.askProof(), pin)
 }
 
+func TestRequirePQKeyExchange(t *testing.T) {
+	e, key := newProofEnv(t, func(cfg map[string]any) { cfg["require_pq_key_exchange"] = true })
+	curves := func(id tls.CurveID) func(*tls.Config) {
+		return func(c *tls.Config) { c.CurvePreferences = []tls.CurveID{id} }
+	}
+	code := e.code("alice", "Phone")
+	enroll := signedReq{path: "device/simpleenroll", bearer: code, body: csrBody(t, newKey(t, elliptic.P384()), "x")}
+	for _, id := range []tls.CurveID{tls.CurveP384, tls.CurveP521} {
+		c := e.dial(nil, curves(id))
+		wantRefusal(t, id.String()+" proof", c.askProof(), 403, "pq_key_exchange_required")
+		wantRefusal(t, id.String()+" enrollment", c.send(enroll), 403, "pq_key_exchange_required")
+		if !strings.Contains(e.logs.String(), `"key_exchange":"`+id.String()+`"`) {
+			t.Errorf("%v not logged", id)
+		}
+	}
+	for _, id := range []tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024} {
+		c := e.dial(nil, curves(id))
+		c.checkProof(id.String(), c.askProof(), slhdsa.Fingerprint(key.Public()))
+	}
+	if r := e.send(enroll); r.status != 200 {
+		t.Errorf("code after the refusals: %d %s", r.status, r.body)
+	}
+}
+
 // The real server (not httptest's) speaks HTTP/1.1 only and keeps the
 // connection open after a proof.
 func TestServerProtocols(t *testing.T) {

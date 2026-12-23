@@ -100,7 +100,9 @@ func (s *Service) Handler() (http.Handler, error) {
 			return nil, err
 		}
 		mux.HandleFunc("GET "+estPrefix+"wifi/profile", s.authenticated("wifi_profile", 0,
-			func(w http.ResponseWriter, r *http.Request, _ authRequest) {
+			func(w http.ResponseWriter, r *http.Request, a authRequest) {
+				s.log.Info("wifi_profile", "remote", r.RemoteAddr, "device", a.dev.ID,
+					"username", a.dev.Username, "key_exchange", keyExchange(r))
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("Cache-Control", "no-store")
 				w.Write(profile)
@@ -110,6 +112,12 @@ func (s *Service) Handler() (http.Handler, error) {
 	// into a different type than the one it was sent as.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		// Before everything else, server/proof included, so the app stops
+		// before it sends a setup code.
+		if s.cfg.RequirePQKeyExchange && !pqKeyExchange(r) {
+			s.refuse(w, r, "request", fail(403, "pq_key_exchange_required", "a key exchange with ML-KEM is required", nil))
+			return
+		}
 		// Signatures cover the path the mux routes by. Anything the mux
 		// would decode, clean or ignore (a query) is refused, so that is
 		// also exactly what was sent.
@@ -131,6 +139,9 @@ func cacertsBody(path string) ([]byte, error) {
 
 func (s *Service) static(body []byte) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		s.logSampled("cacerts", func(log *slog.Logger) {
+			log.Info("cacerts", "remote", r.RemoteAddr, "path", r.URL.Path, "key_exchange", keyExchange(r))
+		})
 		w.Header().Set("Content-Type", pkcs7Type)
 		w.Header().Set("Content-Transfer-Encoding", "base64")
 		w.Write(body)
@@ -157,7 +168,8 @@ func (s *Service) refuse(w http.ResponseWriter, r *http.Request, event string, e
 	if !errors.As(err, &f) {
 		f = fail(500, "internal_error", "internal error", err)
 	}
-	attrs = append(attrs, "remote", r.RemoteAddr, "reason", f.Reason, "status", f.Status)
+	attrs = append(attrs, "remote", r.RemoteAddr, "reason", f.Reason, "status", f.Status,
+		"key_exchange", keyExchange(r))
 	if f.Err != nil {
 		attrs = append(attrs, "error", f.Err.Error())
 	}
@@ -492,7 +504,8 @@ func (s *Service) handleDeviceEnroll(w http.ResponseWriter, r *http.Request) {
 		s.refuse(w, r, event, err, "device", dev.ID, "username", dev.Username, "label", dev.Label)
 		return
 	}
-	attrs := []any{"remote", r.RemoteAddr, "device", dev.ID, "username", dev.Username, "label", dev.Label}
+	attrs := []any{"remote", r.RemoteAddr, "device", dev.ID, "username", dev.Username, "label", dev.Label,
+		"key_exchange", keyExchange(r)}
 	if s.attestation != nil {
 		attrs = append(attrs, attestationLogAttrs(attResult)...)
 	}
@@ -693,7 +706,8 @@ func (s *Service) handleEnroll(event string, p profile) http.HandlerFunc {
 				s.refuse(w, r, event, err, "device", dev.ID, "username", dev.Username)
 				return
 			}
-			s.log.Info(event, "remote", r.RemoteAddr, "device", dev.ID, "username", dev.Username, "label", dev.Label)
+			s.log.Info(event, "remote", r.RemoteAddr, "device", dev.ID, "username", dev.Username, "label", dev.Label,
+				"key_exchange", keyExchange(r))
 			s.respond(w, certs)
 			return
 		}
@@ -716,7 +730,8 @@ func (s *Service) handleEnroll(event string, p profile) http.HandlerFunc {
 			s.refuse(w, r, event, err, "device", dev.ID, "username", dev.Username)
 			return
 		}
-		attrs := []any{"remote", r.RemoteAddr, "device", dev.ID, "username", dev.Username, "label", dev.Label}
+		attrs := []any{"remote", r.RemoteAddr, "device", dev.ID, "username", dev.Username, "label", dev.Label,
+			"key_exchange", keyExchange(r)}
 		if s.attestation != nil {
 			attrs = append(attrs, attestationLogAttrs(attResult)...)
 		}
@@ -736,7 +751,8 @@ func (s *Service) handleConfirm(w http.ResponseWriter, r *http.Request, a authRe
 		s.refuse(w, r, event, err, "device", dev.ID, "username", dev.Username)
 		return
 	}
-	s.log.Info(event, "remote", r.RemoteAddr, "device", dev.ID, "username", dev.Username, "serial", normalizeSerial(serial))
+	s.log.Info(event, "remote", r.RemoteAddr, "device", dev.ID, "username", dev.Username, "serial", normalizeSerial(serial),
+		"key_exchange", keyExchange(r))
 	w.WriteHeader(http.StatusNoContent)
 }
 

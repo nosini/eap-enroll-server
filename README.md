@@ -47,6 +47,7 @@ fields are errors.
 | `require_ml_dsa_key` | Require every device credential to have an ML-DSA-87 key that signs its requests (default `false`). With `true`, phones whose app or Android version can't make the key can't enroll, and devices enrolled without one are refused at once and need a new code. Without it, devices that have a key still need it on every request. |
 | `server_slh_dsa` | Optional, needs `wifi_profile`: the service's own SLH-DSA-SHA2-256f key, with which it proves itself to the phones (see [Server key](#server-key)). `key_file` is the active private key; `standby_key` (optional) is the fingerprint of the next one. Read at start. |
 | `require_slh_dsa_key` | The same as `require_ml_dsa_key` for an SLH-DSA key (default `false`). Needs `server_slh_dsa`. |
+| `require_pq_key_exchange` | Refuse connections whose key exchange has no ML-KEM (default `false`). |
 | `openbao.*` | Address (`https://host[:port]`, optionally with a path; no user info, query or `#`), CA file (required: the only CA trusted for OpenBao), optional TLS server name, AppRole role ID and secret ID files, and the mounts, roles and KV path (defaults as in the example). |
 
 [deploy/eap-enroll.service](deploy/eap-enroll.service) is an example

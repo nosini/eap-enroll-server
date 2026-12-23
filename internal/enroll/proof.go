@@ -6,6 +6,7 @@ package enroll
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net/http"
 	"strconv"
@@ -102,9 +103,23 @@ func (s *Service) handleServerProof(w http.ResponseWriter, r *http.Request) {
 		s.refuse(w, r, event, err)
 		return
 	}
-	s.log.Info(event, "remote", r.RemoteAddr)
+	s.log.Info(event, "remote", r.RemoteAddr, "key_exchange", keyExchange(r))
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.Itoa(len(proof)))
 	w.Header().Set("Cache-Control", "no-store")
 	w.Write(proof)
+}
+
+// keyExchange names the key exchange group of the request's connection,
+// for the log.
+func keyExchange(r *http.Request) string {
+	if r.TLS == nil {
+		return "none"
+	}
+	return r.TLS.CurveID.String()
+}
+
+// pqKeyExchange reports whether the connection's key exchange has ML-KEM.
+func pqKeyExchange(r *http.Request) bool {
+	return r.TLS != nil && (r.TLS.CurveID == tls.X25519MLKEM768 || r.TLS.CurveID == tls.SecP384r1MLKEM1024)
 }

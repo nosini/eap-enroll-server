@@ -141,7 +141,12 @@ the phone's keystore and that only this service trusts.
 TLS 1.3 uses hybrid post-quantum key exchange first (`X25519MLKEM768`,
 then `SecP384r1MLKEM1024`), with P-384 and P-521 as the classical
 groups. P-256 and plain X25519 are not offered, so a phone without
-hybrid post-quantum support falls back to P-384.
+hybrid post-quantum support falls back to P-384. With
+`require_pq_key_exchange`, every request on a connection with one of the
+classical groups gets 403 `pq_key_exchange_required`, before anything
+else is looked at. The refusal is in HTTP and not in the handshake, so
+that the phone and the log can name the reason; `server/proof` is refused
+too, so the app stops before it sends a setup code.
 
 The service speaks HTTP/1.1 only: the app doesn't use HTTP/2, whose
 streams would multiply the memory that one connection's headers can take.
@@ -561,7 +566,8 @@ logged line's window reports the count in one
 `rate_limited_suppressed` event, so a flood of them cannot drown the
 audit events around it. The same sampling applies, each with its own
 count and `<name>_suppressed` event, to the other lines anyone can cause
-without limit: the refusals `busy` and `bad_path`. It also applies to over-limit
+without limit: the refusals `busy`, `bad_path` and
+`pq_key_exchange_required`, and `cacerts`. It also applies to over-limit
 connection refusals (`connection_refused`, with
 `connection_refused_suppressed` for the dropped count).
 
@@ -569,13 +575,14 @@ connection refusals (`connection_refused`, with
 
 JSON lines on standard error (the journal): `code_created`,
 `enroll_device`, `enroll_wifi`, `reenroll_device`, `confirm_wifi`,
-`server_proof`,
+`wifi_profile`, `server_proof`, `cacerts`,
 `certificate_issued`, `device_disabled`, `cert_revoked`,
 `device_deleted`, `credential_reuse`, `unused_credentials_superseded`,
 `disable_failed`, `revoke_failed`,
 `code_failures_high`, `rate_limited_suppressed`, `connection_refused`,
 `connection_refused_suppressed`, `tls_handshake_errors_suppressed`,
 `busy_suppressed`, `bad_path_suppressed`,
+`pq_key_exchange_required_suppressed`, `cacerts_suppressed`,
 and `<event>_refused` with a
 `reason`: `bad_code`, `code_used`, `code_expired`, `no_code`,
 `no_client_cert`, `unknown_cert`, `expired_cert`, `user_disabled`,
@@ -584,7 +591,7 @@ and `<event>_refused` with a
 `body_too_large`, `bad_attestation`, `attestation_refused`,
 `bad_ml_dsa_key`, `bad_slh_dsa_key`, `bad_signature`,
 `ml_dsa_key_required`, `slh_dsa_key_required`,
-`bad_path`, `busy`,
+`pq_key_exchange_required`, `bad_path`, `busy`,
 `attestation_status_unavailable`, `unknown_serial`, `revoked_serial`,
 `expired_serial`, `openbao_error`, `openbao_wrong_certificate`,
 `store_error`, `internal_error` or `unsupported_media_type`. Failed
@@ -600,6 +607,9 @@ device only for `device_disabled` and `credential_reuse`); the header
 carries nothing but the fixed code, and the text body stays for logs.
 Fields: remote
 address, device ID, username, label, serial, expiry, as far as known.
+The line for a request (`enroll_*`, `reenroll_device`, `confirm_wifi`,
+`wifi_profile`, `server_proof`, `cacerts` and every `<event>_refused`)
+has `key_exchange`, the key exchange group of its connection.
 Successful device enrollments also log the attestation security level,
 verified-boot state, device lock state, verified boot key, attestation
 version, OS version and patch levels, and `ml_dsa_key`: the SHA-256 of

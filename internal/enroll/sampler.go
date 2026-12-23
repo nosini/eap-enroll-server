@@ -38,7 +38,7 @@ func newLogSampler(limit int, window time.Duration) *logSampler {
 // limit, by refusal reason or event (logSampled).
 func newSamplers() map[string]*logSampler {
 	m := make(map[string]*logSampler)
-	for _, name := range []string{"rate_limited", "busy", "bad_path"} {
+	for _, name := range []string{"rate_limited", "busy", "bad_path", "pq_key_exchange_required", "cacerts"} {
 		m[name] = newLogSampler(sampleLimit, sampleWindow)
 	}
 	return m

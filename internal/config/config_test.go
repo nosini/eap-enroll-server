@@ -384,6 +384,7 @@ func TestServerSLHDSA(t *testing.T) {
 		"no standby": {func(v map[string]any, key string) {
 			v["server_slh_dsa"] = map[string]any{"key_file": key}
 			v["require_slh_dsa_key"] = true
+			v["require_pq_key_exchange"] = true
 		}, ""},
 		"no key file": {func(v map[string]any, _ string) {
 			v["server_slh_dsa"] = map[string]any{}

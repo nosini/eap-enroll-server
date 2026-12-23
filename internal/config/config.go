@@ -129,6 +129,9 @@ type Config struct {
 	// ServerSLHDSA: phones send SLH-DSA headers only to a service whose
 	// key they have pinned.
 	RequireSLHDSAKey bool `json:"require_slh_dsa_key"`
+	// RequirePQKeyExchange refuses every request on a connection whose
+	// key exchange has no ML-KEM.
+	RequirePQKeyExchange bool `json:"require_pq_key_exchange"`
 }
 
 // WifiKeyCurveNames are the curves wifi_key_curves may name, strongest
