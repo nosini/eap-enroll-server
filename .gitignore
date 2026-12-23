@@ -5,3 +5,9 @@
 *.db-wal
 *.db-shm
 AGENT-HANDOFF.md
+
+# Private signing keys never belong in the repository.
+*.key
+*.jks
+*.keystore
+*.p12

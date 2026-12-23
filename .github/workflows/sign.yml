@@ -1,0 +1,142 @@
+# Signs the SHA-256 checksums of the release files with ML-DSA-87,
+# SLH-DSA-SHA2-256s and Ed448, and attests the files' build provenance through
+# GitHub. It is the same in every project.
+#
+# It works on the checksums alone. No file from the build is downloaded or
+# run here, and the job with the keys can't mint OIDC tokens, nor the other
+# way round.
+name: Sign
+
+on:
+  workflow_call:
+    inputs:
+      checksums:
+        description: SHA-256 checksums of the release files, in sha256sum format
+        type: string
+        required: true
+    outputs:
+      artifact:
+        description: Name of the artifact with SHA256SUMS and its signatures
+        value: ${{ jobs.sign.outputs.artifact }}
+    secrets:
+      # "required" only catches a caller that doesn't pass them; the signing
+      # step checks that they have a value.
+      RELEASE_SIGNING_KEY_MLDSA87:
+        description: ML-DSA-87 private key, PEM
+        required: true
+      RELEASE_SIGNING_KEY_SLHDSA256S:
+        description: SLH-DSA-SHA2-256s private key, PEM
+        required: true
+      RELEASE_SIGNING_KEY_ED448:
+        description: Ed448 private key, PEM
+        required: true
+
+permissions: {}
+
+jobs:
+  sign:
+    name: Signatures
+    # Has OpenSSL 3.5, the first version with ML-DSA and SLH-DSA.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    # Holds the private keys; only v* tags may use it (docs/releases.md).
+    environment: release
+    permissions:
+      contents: read
+    outputs:
+      artifact: signatures
+    steps:
+      # For the public keys.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          persist-credentials: false
+
+      - name: Sign SHA256SUMS
+        env:
+          CHECKSUMS: ${{ inputs.checksums }}
+          RELEASE_SIGNING_KEY_MLDSA87: ${{ secrets.RELEASE_SIGNING_KEY_MLDSA87 }}
+          RELEASE_SIGNING_KEY_SLHDSA256S: ${{ secrets.RELEASE_SIGNING_KEY_SLHDSA256S }}
+          RELEASE_SIGNING_KEY_ED448: ${{ secrets.RELEASE_SIGNING_KEY_ED448 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CHECKSUMS" ]; then
+            echo "::error::the build output no checksums"
+            exit 1
+          fi
+          if grep -qvE '^[0-9a-f]{64}  [0-9A-Za-z][0-9A-Za-z._+-]*$' <<< "$CHECKSUMS"; then
+            echo "::error::the build's checksums are not in sha256sum format"
+            exit 1
+          fi
+          # The names start at column 67.
+          names=$(cut -c 67- <<< "$CHECKSUMS")
+          if grep -q '^SHA256SUMS' <<< "$names"; then
+            echo "::error::the build has a file named like the signed checksums"
+            exit 1
+          fi
+          duplicates=$(sort <<< "$names" | uniq -d)
+          if [ -n "$duplicates" ]; then
+            echo "::error::the build's checksums list a file twice: ${duplicates//$'\n'/ }"
+            exit 1
+          fi
+          for key in RELEASE_SIGNING_KEY_{MLDSA87,SLHDSA256S,ED448}; do
+            if [ -z "${!key}" ]; then
+              echo "::error::$key must be set in the release environment"
+              exit 1
+            fi
+          done
+          mkdir signed
+          printf '%s\n' "$CHECKSUMS" > signed/SHA256SUMS
+
+          umask 077
+          keydir=$(mktemp -d "$RUNNER_TEMP/release-keys.XXXXXX")
+          trap 'rm -rf "$keydir"' EXIT
+          printf '%s\n' "$RELEASE_SIGNING_KEY_MLDSA87" > "$keydir/mldsa87.key"
+          printf '%s\n' "$RELEASE_SIGNING_KEY_SLHDSA256S" > "$keydir/slhdsa256s.key"
+          printf '%s\n' "$RELEASE_SIGNING_KEY_ED448" > "$keydir/ed448.key"
+
+          # A key of another type would sign just as happily under the wrong
+          # name. Verifying with the repository's public key catches a secret
+          # that belongs to another key.
+          declare -A type=([mldsa87]=ML-DSA-87 [slhdsa256s]=SLH-DSA-SHA2-256s [ed448]=ED448)
+          for alg in mldsa87 slhdsa256s ed448; do
+            pub="repo/keys/release-$alg.pub"
+            text=$(openssl pkey -pubin -in "$pub" -noout -text)
+            if [ "${text%%$'\n'*}" != "${type[$alg]} Public-Key:" ]; then
+              echo "::error::$pub is not an ${type[$alg]} key"
+              exit 1
+            fi
+            openssl pkeyutl -sign -inkey "$keydir/$alg.key" -rawin \
+              -in signed/SHA256SUMS -out "signed/SHA256SUMS.$alg.sig"
+            openssl pkeyutl -verify -pubin -inkey "$pub" -rawin \
+              -in signed/SHA256SUMS -sigfile "signed/SHA256SUMS.$alg.sig"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signatures
+          path: signed/
+          if-no-files-found: error
+          retention-days: 7
+
+  # SLSA build provenance for every file in the checksums, signed through
+  # Sigstore with a short-lived certificate for this workflow run. It can't be
+  # taken back, so it waits for sign, which has checked the same input and
+  # passed the release environment's rules.
+  attest:
+    name: GitHub attestation
+    needs: sign
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - name: Write the checksums
+        env:
+          CHECKSUMS: ${{ inputs.checksums }}
+        run: printf '%s\n' "$CHECKSUMS" > "$RUNNER_TEMP/SHA256SUMS"
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/SHA256SUMS

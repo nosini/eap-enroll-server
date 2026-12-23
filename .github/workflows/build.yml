@@ -1,0 +1,126 @@
+# Builds the release binary. It never gets a signing key or write access. The
+# contract with release.yml and sign.yml: every build job uploads its
+# finished files as an artifact named build-SOMETHING, and collect turns
+# those into one artifact and its SHA-256 checksums.
+#
+# A manual run builds without signing or publishing.
+name: Build
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: The version to build, without the v
+        type: string
+        required: true
+    outputs:
+      artifact:
+        description: Name of the artifact with the release files
+        value: ${{ jobs.collect.outputs.artifact }}
+      checksums:
+        description: The files' SHA-256 checksums, in sha256sum format
+        value: ${{ jobs.collect.outputs.checksums }}
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version || format('dev-{0}', github.sha) }}
+
+jobs:
+  # Reproducible: the same commit, Go release and flags give the same file on
+  # any machine (docs/releases.md).
+  binary:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/install-go
+
+      # The version is in the file name. The signature covers the name, so an
+      # old release can't be passed off as a new one.
+      - name: Build
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: amd64
+          GOFLAGS: ''
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/dist"
+          binary="$RUNNER_TEMP/dist/eap-enroll-$VERSION-linux-amd64"
+          go build -trimpath -buildvcs=false -o "$binary" ./cmd/eap-enroll
+          kind=$(file -b "$binary")
+          echo "$kind"
+          [[ "$kind" == *x86-64*"statically linked"* ]]
+          "$binary" help
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-linux-amd64
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  collect:
+    needs: [binary]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      artifact: release-files
+      checksums: ${{ steps.checksums.outputs.checksums }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+          path: builds
+
+      - name: Collect and hash the files
+        id: checksums
+        run: |
+          set -euo pipefail
+          if [ ! -d builds ]; then
+            echo "::error::no build job uploaded an artifact named build-*"
+            exit 1
+          fi
+          mkdir dist
+          while IFS= read -r -d '' file; do
+            name=${file##*/}
+            if ! [[ "$name" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]*$ ]] || [[ "$name" == SHA256SUMS* ]]; then
+              echo "::error::unsupported file name '$name'"
+              exit 1
+            fi
+            if [ -e "dist/$name" ]; then
+              echo "::error::two builds produced a file named $name"
+              exit 1
+            fi
+            if [[ "$name" != *"$VERSION"* ]]; then
+              echo "::warning::$name doesn't have the version in its name"
+            fi
+            mv "$file" "dist/$name"
+          done < <(find builds -type f -print0)
+          cd dist
+          export LC_ALL=C
+          checksums=$(sha256sum -- *)
+          {
+            echo 'checksums<<END_OF_CHECKSUMS'
+            echo "$checksums"
+            echo END_OF_CHECKSUMS
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo '```'
+            echo "$checksums"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7

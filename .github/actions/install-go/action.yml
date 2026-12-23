@@ -1,0 +1,22 @@
+name: Install Go
+description: Installs the pinned Go release, for the tests and the release build alike.
+
+runs:
+  using: composite
+  steps:
+    # The official tarball and its SHA-256 from https://go.dev/dl/; change
+    # them together.
+    - name: Install the pinned Go
+      shell: bash
+      env:
+        VERSION: go1.27.5
+        SHA256: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+      run: |
+        set -euo pipefail
+        tarball="$RUNNER_TEMP/go.tar.gz"
+        curl -fsSL --retry 3 -o "$tarball" "https://go.dev/dl/$VERSION.linux-amd64.tar.gz"
+        echo "$SHA256  $tarball" | sha256sum -c -
+        mkdir "$RUNNER_TEMP/toolchain"
+        tar -C "$RUNNER_TEMP/toolchain" -xzf "$tarball"
+        echo "$RUNNER_TEMP/toolchain/go/bin" >> "$GITHUB_PATH"
+        echo GOTOOLCHAIN=local >> "$GITHUB_ENV"

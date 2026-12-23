@@ -15,14 +15,26 @@ key stays in their keystore.
   encodings, setup URI).
 - [docs/openbao.md](docs/openbao.md): mounts, roles and AppRole policy
   the service needs.
+- [docs/releases.md](docs/releases.md): how releases are made and signed.
 
-## Build
+## Install
 
-Go 1.27.3 or newer:
+[Releases](https://github.com/nosini/eap-enroll-server/releases) have a
+static binary for Linux on x86-64. Download
+`eap-enroll-<version>-linux-amd64`, `SHA256SUMS` and the three `.sig` files
+into one directory, check them and install the binary:
+
+```sh
+sudo install -m 0755 eap-enroll-<version>-linux-amd64 /usr/local/bin/eap-enroll
+```
+
+[Verifying a download](docs/releases.md#verifying-a-download) has the
+commands for checking the signatures and where the binary was built.
+
+To build it from source instead, with Go 1.27.3 or newer:
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -o eap-enroll ./cmd/eap-enroll
-go test ./...
 ```
 
 ## Configure

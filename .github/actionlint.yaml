@@ -1,0 +1,4 @@
+# Runner images newer than the pinned actionlint knows.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04

@@ -41,7 +41,7 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectProc=invisible
 ProcSubset=pid
-# No AF_UNIX: the binary is built with CGO_ENABLED=0 (as in the README),
+# No AF_UNIX: the binary is built with CGO_ENABLED=0 (as releases are),
 # so name resolution needs no Unix sockets.
 RestrictAddressFamilies=AF_INET AF_INET6
 # The port must match "listen" in the configuration.
