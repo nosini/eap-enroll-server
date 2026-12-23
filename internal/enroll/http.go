@@ -26,6 +26,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -44,9 +45,9 @@ const maxBody = 16 << 10
 // maxConfirmBody bounds a wifi/confirm body, a serial in hex.
 const maxConfirmBody = 256
 
-// maxAttestationHeader bounds each certificate chain header
-// (Key-Attestation, ML-DSA-Key). A larger one is refused with 400.
-const maxAttestationHeader = 16 << 10
+// maxChainHeader bounds the base64 text of each certificate chain header
+// (Key-Attestation, ML-DSA-Key). A longer one is refused with 400.
+const maxChainHeader = 16 << 10
 
 // maxHeaderBytes is the server's limit for all request headers: two
 // chains and two ML-DSA-87 signatures fit well below it.
@@ -100,6 +101,13 @@ func (s *Service) Handler() (http.Handler, error) {
 	// into a different type than the one it was sent as.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		// Signatures cover the path the mux routes by. Anything the mux
+		// would decode, clean or ignore (a query) is refused, so that is
+		// also exactly what was sent.
+		if r.RequestURI != r.URL.Path || path.Clean(r.URL.Path) != r.URL.Path {
+			s.refuse(w, r, "request", fail(400, "bad_path", "the request target must be an endpoint's exact path", nil))
+			return
+		}
 		mux.ServeHTTP(w, r)
 	}), nil
 }
@@ -120,6 +128,20 @@ func (s *Service) static(body []byte) http.HandlerFunc {
 	}
 }
 
+// logSampled lets write log one line if the sampler for name allows it,
+// followed by <name>_suppressed with the number of lines dropped in the
+// last window, if any. Without a sampler for name, it always logs.
+func (s *Service) logSampled(name string, write func(*slog.Logger)) {
+	allowed, suppressed := s.samplers[name].allow(s.clockNow())
+	if !allowed {
+		return
+	}
+	write(s.log)
+	if suppressed > 0 {
+		s.log.Warn(name+"_suppressed", "count", suppressed)
+	}
+}
+
 // refuse logs a refusal and answers with its status.
 func (s *Service) refuse(w http.ResponseWriter, r *http.Request, event string, err error, attrs ...any) {
 	var f *Failure
@@ -134,19 +156,12 @@ func (s *Service) refuse(w http.ResponseWriter, r *http.Request, event string, e
 	if f.Status >= 500 {
 		level = slog.LevelError
 	}
-	// rate_limited lines are sampled: an unauthenticated flood of them
-	// must not drown the audit events that follow. Every other refusal
-	// is always logged.
-	if f.Reason == "rate_limited" && s.refusalLog != nil {
-		if allowed, suppressed := s.refusalLog.allow(s.clockNow()); allowed {
-			s.log.Log(r.Context(), level, event+"_refused", attrs...)
-			if suppressed > 0 {
-				s.log.Warn("rate_limited_suppressed", "count", suppressed)
-			}
-		}
-	} else {
-		s.log.Log(r.Context(), level, event+"_refused", attrs...)
-	}
+	// The reasons in newSamplers are sampled: an unauthenticated flood of
+	// them must not drown the audit events that follow. Every other
+	// refusal is always logged.
+	s.logSampled(f.Reason, func(log *slog.Logger) {
+		log.Log(r.Context(), level, event+"_refused", attrs...)
+	})
 	if f.Reason == "credential_superseded" {
 		// Close keep-alive connections opened before the credential was
 		// replaced, so the phone reconnects with the current one.
@@ -554,7 +569,7 @@ func (s *Service) readSignedRequest(w http.ResponseWriter, r *http.Request, cred
 		if pub, err = parseMLDSAKey(cred.MLDSAKey); err != nil {
 			return nil, nil, fail(500, "store_error", "internal error", fmt.Errorf("stored ML-DSA key: %w", err))
 		}
-		if sig, err = headerSignature(r, headerMLDSASignature); err != nil {
+		if sig, err = fixedHeader(r, headerMLDSASignature, mldsaParams.SignatureSize()); err != nil {
 			return nil, nil, fail(401, "bad_signature", "invalid request signature", err)
 		}
 	}
@@ -796,7 +811,7 @@ func (s *Service) TLSConfig() (*tls.Config, error) {
 		GetCertificate: k.get,
 		ClientAuth:     tls.VerifyClientCertIfGiven,
 		ClientCAs:      pool,
-		NextProtos:     []string{"h2", "http/1.1"},
+		NextProtos:     []string{"http/1.1"},
 		// Hybrid post-quantum key exchange first; the classical floor
 		// is P-384. No P-256 and no plain X25519 are offered, so a
 		// phone without hybrid PQ falls back to P-384.
@@ -865,6 +880,10 @@ func (s *Service) Server() (*http.Server, error) {
 		sampler: s.handshakeLog,
 		now:     func() time.Time { return s.clockNow() },
 	}, "", 0)
+	// No HTTP/2: the app doesn't speak it, and its streams would multiply
+	// the memory a connection's headers can take.
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
 	return &http.Server{
 		Addr:              s.cfg.Listen,
 		Handler:           handler,
@@ -873,9 +892,10 @@ func (s *Service) Server() (*http.Server, error) {
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		MaxHeaderBytes:    maxHeaderBytes,
-		ErrorLog:          errorLog,
-		HTTP2:             &http.HTTP2Config{MaxConcurrentStreams: 16},
+		// Anyone can hold a connection this long.
+		IdleTimeout:    30 * time.Second,
+		MaxHeaderBytes: maxHeaderBytes,
+		ErrorLog:       errorLog,
+		Protocols:      protocols,
 	}, nil
 }

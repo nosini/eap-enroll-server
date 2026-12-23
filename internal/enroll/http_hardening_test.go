@@ -109,14 +109,29 @@ func TestTLSCurvePreferences(t *testing.T) {
 	}
 }
 
-func TestServerHTTP2Streams(t *testing.T) {
-	e := newEnv(t)
-	srv, err := e.svc.Server()
-	if err != nil {
-		t.Fatal(err)
+// The path that was sent is the path that was signed.
+func TestExactPath(t *testing.T) {
+	e := newMLDSAEnv(t)
+	d := e.enrollMLDSA("alice")
+	raw := func(target string) result {
+		c := e.dial(d.cert, nil)
+		req, _ := http.NewRequest(http.MethodGet, "https://enroll.test/", nil)
+		req.URL.Opaque = target
+		return c.roundTrip(req)
 	}
-	if srv.HTTP2 == nil || srv.HTTP2.MaxConcurrentStreams != 16 {
-		t.Errorf("HTTP2 config %+v, want MaxConcurrentStreams 16", srv.HTTP2)
+	if r := raw("/.well-known/est/wifi/cacerts"); r.status != 200 {
+		t.Fatalf("exact path: %d", r.status)
+	}
+	for _, target := range []string{
+		"/.well-known/est/wifi/cacerts?x=1", "/.well-known/est/wifi/cacerts?", "/.well-known/est/wifi/cacerts/",
+		"/.well-known/est//wifi/cacerts", "/.well-known/est/./wifi/cacerts", "/.well-known/est/device/../wifi/cacerts",
+		"/.well-known/est/wifi/%63acerts", "/.well-known/est/wifi%2Fcacerts", "//.well-known/est/wifi/cacerts",
+		"https://enroll.test/.well-known/est/wifi/cacerts",
+	} {
+		wantRefusal(t, target, raw(target), 400, "bad_path")
+	}
+	if r := raw("/.well-known/est/unknown"); r.status != 404 {
+		t.Errorf("unknown path: %d", r.status)
 	}
 }
 

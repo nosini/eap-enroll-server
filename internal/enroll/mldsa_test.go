@@ -19,6 +19,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/base64"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -72,8 +73,8 @@ func keyChain(t testing.TB, k *mldsa.PrivateKey) string {
 	return base64.StdEncoding.EncodeToString(leaf.Raw)
 }
 
-// signedReq is a request sent over its own TLS connection, so that it can
-// be signed with the connection's exporter value as the app does.
+// signedReq is a request that is signed for its TLS connection, as the
+// app does.
 type signedReq struct {
 	method, path, bearer string
 	body                 []byte
@@ -90,7 +91,72 @@ type signedReq struct {
 	burst bool
 }
 
+// phoneConn is a TLS connection of the app.
+type phoneConn struct {
+	e      *env
+	conn   *tls.Conn
+	reader *bufio.Reader
+	cert   []byte // DER of the client certificate, or nil
+}
+
+// dial opens a connection, offering cert if it isn't nil. change, if set,
+// changes the TLS configuration.
+func (e *env) dial(cert *tls.Certificate, change func(*tls.Config)) *phoneConn {
+	e.t.Helper()
+	pool := x509.NewCertPool()
+	pool.AddCert(e.setupCA.cert)
+	cfg := &tls.Config{RootCAs: pool, ServerName: "enroll.test", MinVersion: tls.VersionTLS13}
+	c := &phoneConn{e: e}
+	if cert != nil {
+		cfg.Certificates = []tls.Certificate{*cert}
+		c.cert = cert.Certificate[0]
+	}
+	if change != nil {
+		change(cfg)
+	}
+	conn, err := tls.Dial("tcp", e.srv.Listener.Addr().String(), cfg)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { conn.Close() })
+	c.conn, c.reader = conn, bufio.NewReader(conn)
+	return c
+}
+
+func (c *phoneConn) export(label string, length int) []byte {
+	c.e.t.Helper()
+	state := c.conn.ConnectionState()
+	v, err := state.ExportKeyingMaterial(label, []byte{}, length)
+	if err != nil {
+		c.e.t.Fatal(err)
+	}
+	return v
+}
+
+// roundTrip sends a request and reads the answer, leaving the connection
+// open.
+func (c *phoneConn) roundTrip(req *http.Request) result {
+	c.e.t.Helper()
+	if err := req.Write(c.conn); err != nil {
+		return result{err: err}
+	}
+	resp, err := http.ReadResponse(c.reader, req)
+	if err != nil {
+		return result{err: err}
+	}
+	return c.e.result(resp)
+}
+
+// send sends q on a connection of its own.
 func (e *env) send(q signedReq) result {
+	e.t.Helper()
+	c := e.dial(q.cert, nil)
+	defer c.conn.Close()
+	return c.send(q)
+}
+
+func (c *phoneConn) send(q signedReq) result {
+	e := c.e
 	e.t.Helper()
 	if !q.burst {
 		e.advance(time.Duration(float64(time.Second) / postRate))
@@ -98,33 +164,10 @@ func (e *env) send(q signedReq) result {
 	if q.method == "" {
 		q.method = http.MethodPost
 	}
-	pool := x509.NewCertPool()
-	pool.AddCert(e.setupCA.cert)
-	cfg := &tls.Config{RootCAs: pool, ServerName: "enroll.test", MinVersion: tls.VersionTLS13}
-	var certDER []byte
-	if q.cert != nil {
-		cfg.Certificates = []tls.Certificate{*q.cert}
-		certDER = q.cert.Certificate[0]
-	}
-	conn, err := tls.Dial("tcp", e.srv.Listener.Addr().String(), cfg)
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	defer conn.Close()
-	state := conn.ConnectionState()
-	exporter, err := state.ExportKeyingMaterial("EXPORTER-eap-enroll-request-signature", []byte{}, 32)
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	message := clientMessage(exporter, certDER, q.body, q.method, estPrefix+q.path)
-	if q.sign != nil {
-		message = q.sign(message)
-	}
 	req, err := http.NewRequest(q.method, "https://enroll.test"+estPrefix+q.path, bytes.NewReader(q.body))
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	req.Close = true
 	if q.body != nil {
 		req.Header.Set("Content-Type", "application/pkcs10")
 	}
@@ -134,28 +177,29 @@ func (e *env) send(q signedReq) result {
 	if q.attestation != "" {
 		req.Header.Set("Key-Attestation", q.attestation)
 	}
-	if q.key != nil {
-		req.Header.Set("ML-DSA-Signature", mldsaSign(e.t, q.key, message))
-	}
 	if q.newKey != nil {
 		chain := q.newKeyChain
 		if chain == "" {
 			chain = keyChain(e.t, q.newKey)
 		}
 		req.Header.Set("ML-DSA-Key", chain)
-		req.Header.Set("ML-DSA-Key-Proof", mldsaSign(e.t, q.newKey, message))
 	}
+	message := clientMessage(c.export("EXPORTER-eap-enroll-request-signature", 32), c.cert, q.body, q.method, estPrefix+q.path)
+	if q.sign != nil {
+		message = q.sign(message)
+	}
+	signed := make(http.Header)
+	if q.key != nil {
+		signed.Set("ML-DSA-Signature", mldsaSign(e.t, q.key, message))
+	}
+	if q.newKey != nil {
+		signed.Set("ML-DSA-Key-Proof", mldsaSign(e.t, q.newKey, message))
+	}
+	maps.Copy(req.Header, signed)
 	if q.headers != nil {
 		q.headers(req.Header)
 	}
-	if err := req.Write(conn); err != nil {
-		return result{err: err}
-	}
-	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
-	if err != nil {
-		return result{err: err}
-	}
-	return e.result(resp)
+	return c.roundTrip(req)
 }
 
 func newMLDSAEnv(t *testing.T) *env {
@@ -429,11 +473,20 @@ func TestMLDSAAttestation(t *testing.T) {
 
 // Two full chains and two signatures fit in the server's header limit.
 func TestHeaderLimit(t *testing.T) {
-	if need := 2*maxAttestationHeader + 2*maxSignatureHeader + 4<<10; need > maxHeaderBytes {
-		t.Errorf("headers may need %d bytes, limit %d", need, maxHeaderBytes)
+	size := base64.StdEncoding.EncodedLen
+	need := 2*maxChainHeader + 2*size(mldsa.MLDSA87SignatureSize)
+	if need+4<<10 > maxHeaderBytes {
+		t.Errorf("headers may need %d bytes, limit %d", need+4<<10, maxHeaderBytes)
 	}
-	if n := base64.StdEncoding.EncodedLen(mldsa.MLDSA87SignatureSize); n > maxSignatureHeader {
-		t.Errorf("signature header %d > %d", n, maxSignatureHeader)
+
+	// The server takes that much, and answers 431 to more than its limit.
+	e := newEnv(t)
+	for size, want := range map[int]int{need + 4<<10: 200, maxHeaderBytes + 8<<10: 431} {
+		req, _ := http.NewRequest(http.MethodGet, "https://enroll.test"+estPrefix+"wifi/cacerts", nil)
+		req.Header.Set("Padding", strings.Repeat("a", size))
+		if r := e.dial(nil, nil).roundTrip(req); r.status != want {
+			t.Errorf("%d bytes of headers: %d %v, want %d", size, r.status, r.err, want)
+		}
 	}
 }
 
@@ -605,13 +658,16 @@ func TestHeaderParsing(t *testing.T) {
 		{[]string{sig, sig}, "more than one"},
 		{[]string{sig[:100] + "\n" + sig[100:]}, "line break"},
 		{[]string{sig[:100] + "\r" + sig[100:]}, "line break"},
+		{[]string{sig[4:]}, "characters"},
+		{[]string{strings.TrimRight(sig, "=")}, "characters"},
+		{[]string{sig[:100] + " " + sig[101:]}, "not standard base64"},
 		{[]string{sig}, ""},
 	} {
 		r := httptest.NewRequest(http.MethodGet, "/", nil)
 		for _, v := range c.values {
 			r.Header.Add(headerMLDSASignature, v)
 		}
-		_, err := headerSignature(r, headerMLDSASignature)
+		_, err := fixedHeader(r, headerMLDSASignature, mldsa.MLDSA87SignatureSize)
 		if (c.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.want)) {
 			t.Errorf("%q: %v, want %q", c.values, err, c.want)
 		}
@@ -619,7 +675,7 @@ func TestHeaderParsing(t *testing.T) {
 		for _, v := range c.values {
 			r.Header.Add("Key-Attestation", v)
 		}
-		if _, err := certificateChain(r, "Key-Attestation"); c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+		if _, err := certificateChain(r, "Key-Attestation"); c.want != "" && c.want != "characters" && (err == nil || !strings.Contains(err.Error(), c.want)) {
 			t.Errorf("chain %q: %v, want %q", c.values, err, c.want)
 		}
 	}

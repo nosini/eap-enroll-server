@@ -34,6 +34,16 @@ func newLogSampler(limit int, window time.Duration) *logSampler {
 	return &logSampler{limit: limit, window: window}
 }
 
+// newSamplers are the samplers for the lines anyone can cause without
+// limit, by refusal reason or event (logSampled).
+func newSamplers() map[string]*logSampler {
+	m := make(map[string]*logSampler)
+	for _, name := range []string{"rate_limited", "bad_path"} {
+		m[name] = newLogSampler(sampleLimit, sampleWindow)
+	}
+	return m
+}
+
 // allow reports whether an event at now may be logged. When it is the
 // first logged event of a new window, it also returns how many events
 // the previous window dropped, for a suppressed-count log line.

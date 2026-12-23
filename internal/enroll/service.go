@@ -80,7 +80,7 @@ type Service struct {
 	fingerprint   string
 	limits        *limiter // per client address
 	devices       *limiter // per device, for authenticated requests
-	refusalLog    *logSampler
+	samplers      map[string]*logSampler
 	handshakeLog  *logSampler
 	connLog       *logSampler
 	wifiIssuers   []*x509.Certificate
@@ -126,7 +126,7 @@ func New(cfg *config.Config, st *store.Store, bao *openbao.Client, log *slog.Log
 	return &Service{
 		cfg: cfg, store: st, bao: bao, log: log, now: time.Now, fingerprint: fp,
 		limits: newLimiter(postBurst), devices: newLimiter(deviceBurst),
-		refusalLog:   newLogSampler(sampleLimit, sampleWindow),
+		samplers:     newSamplers(),
 		handshakeLog: newLogSampler(sampleLimit, sampleWindow),
 		connLog:      newLogSampler(sampleLimit, sampleWindow),
 		wifiIssuers:  wifiIssuers, deviceIssuers: deviceIssuers,
@@ -671,7 +671,7 @@ func (s *Service) Authenticate(ctx context.Context, verified [][]*x509.Certifica
 // the copy stops working.
 //
 // The exception is a connection accepted before the credential was
-// superseded: the phone may still have it open (keep-alive, HTTP/2)
+// superseded: the phone may still have it open (keep-alive)
 // after switching to the renewed credential. That request is refused
 // with 401 credential_superseded, and the phone reconnects.
 //

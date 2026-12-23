@@ -133,17 +133,21 @@ the phone's keystore and that only this service trusts.
 TLS 1.3 uses hybrid post-quantum key exchange first (`X25519MLKEM768`,
 then `SecP384r1MLKEM1024`), with P-384 and P-521 as the classical
 groups. P-256 and plain X25519 are not offered, so a phone without
-hybrid post-quantum support falls back to P-384. A 401
-`credential_superseded` answer carries `Connection: close`, which
-closes a connection opened before a credential was replaced: an
-HTTP/1.1 keep-alive connection after the answer, an HTTP/2 connection
-with a GOAWAY once its open streams finish (Go's HTTP/2 server sends no
-`Connection` header but shuts the connection down gracefully).
+hybrid post-quantum support falls back to P-384.
+
+The service speaks HTTP/1.1 only: the app doesn't use HTTP/2, whose
+streams would multiply the memory that one connection's headers can take.
+A 401 `credential_superseded` answer carries `Connection: close`, which
+closes a connection opened before a credential was replaced.
 
 ## Checks
 
 Before anything is signed:
 
+- The request target is exactly an endpoint's path. A query, a
+  percent-encoded or an unclean path is 400 `bad_path`, on every endpoint:
+  the signatures cover the path the request was routed by, and this makes
+  it also the path that was sent.
 - The CSR parses, its signature verifies with its own key, and the key
   is ECDSA on an allowed curve (Wi-Fi: `wifi_key_curves`, P-384 by
   default, which the RADIUS role must sign; device: P-256 or P-384). A
@@ -458,13 +462,15 @@ At the connection level, at most 16 connections per client address
 (IPv6 per /64) and 512 connections in total are open at once. A
 connection over a limit is closed as soon as it is accepted, without
 delaying the accept of others, and its slot is freed exactly once when
-it closes. HTTP/2 allows 16 concurrent streams per connection.
+it closes.
 
 `rate_limited` refusals are logged at most 10 times per minute in
 total. Lines over that are counted instead of logged, and the next
 logged line's window reports the count in one
 `rate_limited_suppressed` event, so a flood of them cannot drown the
-audit events around it. The same sampling applies to over-limit
+audit events around it. The same sampling applies, each with its own
+count and `<name>_suppressed` event, to the other lines anyone can cause
+without limit: the refusal `bad_path`. It also applies to over-limit
 connection refusals (`connection_refused`, with
 `connection_refused_suppressed` for the dropped count).
 
@@ -477,6 +483,7 @@ JSON lines on standard error (the journal): `code_created`,
 `disable_failed`, `revoke_failed`,
 `code_failures_high`, `rate_limited_suppressed`, `connection_refused`,
 `connection_refused_suppressed`, `tls_handshake_errors_suppressed`,
+`bad_path_suppressed`,
 and `<event>_refused` with a
 `reason`: `bad_code`, `code_used`, `code_expired`, `no_code`,
 `no_client_cert`, `unknown_cert`, `expired_cert`, `user_disabled`,
@@ -484,14 +491,15 @@ and `<event>_refused` with a
 `rate_limited`, `too_many_certificates`, `bad_request`, `bad_csr`,
 `body_too_large`, `bad_attestation`, `attestation_refused`,
 `bad_ml_dsa_key`, `bad_signature`, `ml_dsa_key_required`,
+`bad_path`,
 `attestation_status_unavailable`, `unknown_serial`, `revoked_serial`,
 `expired_serial`, `openbao_error`, `openbao_wrong_certificate`,
 `store_error`, `internal_error` or `unsupported_media_type`. Failed
 TLS handshakes (the HTTP server's `http: TLS handshake error` lines)
 are logged at most 10 times per minute, with the dropped count in one
 `tls_handshake_errors_suppressed` event; other server error lines are
-unchanged. `rate_limited` refusals are sampled the same way (see
-"Rate limits"). No other refusal is sampled: events such as
+unchanged. The refusals named under "Rate limits" are sampled the same
+way. No other refusal is sampled: events such as
 `credential_reuse` and `bad_signature` are always logged. Every refusal
 also sends that reason code in an `Enroll-Error` response header, so the
 client can tell refusals apart that share a status (a 403 is a disabled
@@ -505,9 +513,9 @@ version, OS version and patch levels, and `ml_dsa_key`: the SHA-256 of
 the new ML-DSA key's SubjectPublicKeyInfo (`false` without one), with
 its attestation and KeyMint security levels.
 
-Never logged: codes or their hashes, CSRs, certificates, key
-attestation chains, ML-DSA keys and signatures, tokens, AppRole IDs, OpenBao response bodies (only
-status and OpenBao's error strings).
+Never logged: codes or their hashes, CSRs, certificates, key attestation
+chains, ML-DSA keys and signatures, tokens, AppRole IDs,
+OpenBao response bodies (only status and OpenBao's error strings).
 
 ## Storage
 

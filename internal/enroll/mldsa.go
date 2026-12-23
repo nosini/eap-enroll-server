@@ -16,8 +16,9 @@ import (
 	"strings"
 )
 
-// Request signatures with a device credential's ML-DSA key
-// (docs/protocol.md, "ML-DSA keys and request signatures").
+// Request signatures with a device credential's ML-DSA key and the version
+// 1 signed message (docs/protocol.md, "ML-DSA keys and request
+// signatures").
 const (
 	// signatureLabel starts every signed message, followed by a zero byte.
 	signatureLabel = "eap-enroll request signature v1"
@@ -30,10 +31,6 @@ const (
 	headerMLDSAKeyProof  = "ML-DSA-Key-Proof"
 	headerMLDSASignature = "ML-DSA-Signature"
 )
-
-// maxSignatureHeader bounds a signature header: base64 of an ML-DSA-87
-// signature is 6172 bytes.
-const maxSignatureHeader = 8 << 10
 
 // mldsaParams is the only parameter set accepted.
 var mldsaParams = mldsa.MLDSA87()
@@ -78,33 +75,61 @@ func requestMessage(r *http.Request, body []byte) ([]byte, error) {
 	return signedMessage(exporter, clientCert, body, r.Method, r.URL.Path), nil
 }
 
-// headerSignature decodes a signature header: standard base64 of an
-// ML-DSA-87 signature.
-func headerSignature(r *http.Request, name string) ([]byte, error) {
+// hasHeader reports whether the request has the header, even an empty one.
+func hasHeader(r *http.Request, name string) bool {
+	return len(r.Header.Values(name)) > 0
+}
+
+// binaryHeader decodes a header of standard base64 with padding and
+// without line breaks, which must be there once and not be empty.
+// checkLength is given the length of the text before it is decoded.
+func binaryHeader(r *http.Request, name string, checkLength func(n int) error) ([]byte, error) {
 	values := r.Header.Values(name)
 	switch {
 	case len(values) > 1:
 		return nil, fmt.Errorf("more than one %s header", name)
 	case len(values) == 0 || values[0] == "":
 		return nil, fmt.Errorf("missing %s header", name)
-	case len(values[0]) > maxSignatureHeader:
-		return nil, fmt.Errorf("%s header is too long", name)
 	case strings.ContainsAny(values[0], "\r\n"):
 		return nil, fmt.Errorf("%s header contains a line break", name)
 	}
-	sig, err := base64.StdEncoding.Strict().DecodeString(values[0])
+	if err := checkLength(len(values[0])); err != nil {
+		return nil, fmt.Errorf("%s header %w", name, err)
+	}
+	b, err := base64.StdEncoding.Strict().DecodeString(values[0])
 	if err != nil {
 		return nil, fmt.Errorf("%s header is not standard base64: %w", name, err)
 	}
-	if len(sig) != mldsaParams.SignatureSize() {
-		return nil, fmt.Errorf("%s header is not an %v signature", name, mldsaParams)
+	return b, nil
+}
+
+// fixedHeader is binaryHeader for a value of size bytes.
+func fixedHeader(r *http.Request, name string, size int) ([]byte, error) {
+	b, err := binaryHeader(r, name, func(n int) error {
+		if want := base64.StdEncoding.EncodedLen(size); n != want {
+			return fmt.Errorf("has %d characters, not %d", n, want)
+		}
+		return nil
+	})
+	if err == nil && len(b) != size {
+		return nil, fmt.Errorf("%s header has %d bytes, not %d", name, len(b), size)
 	}
-	return sig, nil
+	return b, err
+}
+
+// chainHeader is binaryHeader for a certificate chain.
+func chainHeader(r *http.Request, name string) ([]byte, error) {
+	return binaryHeader(r, name, func(n int) error {
+		if n > maxChainHeader {
+			return fmt.Errorf("is longer than %d characters", maxChainHeader)
+		}
+		return nil
+	})
 }
 
 // verifySignature checks the signature in header name over message.
 func verifySignature(r *http.Request, name string, pub *mldsa.PublicKey, message []byte) error {
-	sig, err := headerSignature(r, name)
+	sig, err := fixedHeader(r, name, mldsaParams.SignatureSize())
 	if err != nil {
 		return err
 	}
@@ -148,8 +173,8 @@ type newMLDSAKey struct {
 // request has no ML-DSA-Key header; the caller decides whether that is
 // allowed.
 func readNewMLDSAKey(r *http.Request, message []byte) (*newMLDSAKey, error) {
-	if len(r.Header.Values(headerMLDSAKey)) == 0 {
-		if len(r.Header.Values(headerMLDSAKeyProof)) > 0 {
+	if !hasHeader(r, headerMLDSAKey) {
+		if hasHeader(r, headerMLDSAKeyProof) {
 			return nil, fmt.Errorf("%s without %s", headerMLDSAKeyProof, headerMLDSAKey)
 		}
 		return nil, nil
@@ -181,23 +206,9 @@ func readNewMLDSAKey(r *http.Request, message []byte) (*newMLDSAKey, error) {
 // certificateChain parses a header of standard base64 of concatenated DER
 // certificates, leaf first (Key-Attestation, ML-DSA-Key).
 func certificateChain(r *http.Request, name string) ([]*x509.Certificate, error) {
-	values := r.Header.Values(name)
-	if len(values) > 1 {
-		return nil, fmt.Errorf("more than one %s header", name)
-	}
-	if len(values) == 0 || values[0] == "" {
-		return nil, fmt.Errorf("missing %s header", name)
-	}
-	h := values[0]
-	if len(h) > maxAttestationHeader {
-		return nil, fmt.Errorf("%s header is longer than %d bytes", name, maxAttestationHeader)
-	}
-	if strings.ContainsAny(h, "\r\n") {
-		return nil, fmt.Errorf("%s header contains a line break", name)
-	}
-	der, err := base64.StdEncoding.Strict().DecodeString(h)
+	der, err := chainHeader(r, name)
 	if err != nil {
-		return nil, fmt.Errorf("%s header is not standard base64: %w", name, err)
+		return nil, err
 	}
 	certs, err := x509.ParseCertificates(der)
 	if err != nil {
